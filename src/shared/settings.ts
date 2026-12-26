@@ -7,12 +7,15 @@ export interface Settings {
   targetLanguage: string;
   /** 实验开关：复用 system prompt 的 KV 前缀 */
   prefixCache: boolean;
+  /** 批处理开关：视口 batch<=3 + 视口外按长度分桶 batch<=8（默认开启） */
+  batchMode: boolean;
 }
 
 const DEFAULTS: Settings = {
   modelHost: null,
   targetLanguage: 'zh-CN',
   prefixCache: true,
+  batchMode: true,
 };
 
 export async function getSettings(): Promise<Settings> {
@@ -20,12 +23,14 @@ export async function getSettings(): Promise<Settings> {
     'modelHost',
     'targetLanguage',
     'prefixCache',
+    'batchMode',
   ])) as Record<string, unknown>;
   return {
     modelHost: typeof raw.modelHost === 'string' && raw.modelHost ? raw.modelHost : null,
     targetLanguage:
       typeof raw.targetLanguage === 'string' ? raw.targetLanguage : DEFAULTS.targetLanguage,
     prefixCache: raw.prefixCache !== false,
+    batchMode: raw.batchMode !== false,
   };
 }
 

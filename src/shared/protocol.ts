@@ -97,6 +97,14 @@ export type EngineRequest =
     }
   | {
       to: 'engine';
+      type: 'translate-batch';
+      reqId: string;
+      items: Array<{ seq: number; text: string }>;
+      target: string;
+      usePrefix?: boolean;
+    }
+  | {
+      to: 'engine';
       type: 'bench';
       text: string;
       target: string;
@@ -157,6 +165,23 @@ export interface EngineChunkEvent {
   delta: string;
 }
 
+export interface EngineSlotDoneEvent {
+  from: 'engine';
+  type: 'slot-done';
+  reqId: string;
+  seq: number;
+  text: string;
+  chunks: number;
+  ms: number;
+  stats: {
+    chunks: number;
+    tokens: number;
+    firstTokenMs: number | null;
+    prefillMs: number;
+    decodeMs: number;
+  };
+}
+
 export interface EngineBootEvent {
   from: 'engine';
   type: 'boot';
@@ -164,7 +189,11 @@ export interface EngineBootEvent {
   state: string;
 }
 
-export type EngineEvent = EngineStatusEvent | EngineChunkEvent | EngineBootEvent;
+export type EngineEvent =
+  | EngineStatusEvent
+  | EngineChunkEvent
+  | EngineSlotDoneEvent
+  | EngineBootEvent;
 
 export interface EngineEnsureResult {
   ok: boolean;

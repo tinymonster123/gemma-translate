@@ -26,7 +26,8 @@ const ROOT = resolve(new URL('..', import.meta.url).pathname);
 const EXT = join(ROOT, '.output', 'chrome-mv3');
 const PORT = 8099;
 const HF_PORT = 8090;
-const FIXTURE = `http://127.0.0.1:${PORT}`;
+const FIXTURE_PATH = process.env.FIXTURE_PATH ?? '/';
+const FIXTURE = `http://127.0.0.1:${PORT}${FIXTURE_PATH}`;
 const HF_BASE = `http://127.0.0.1:${HF_PORT}/`;
 const MODEL_HOST = process.env.MODEL_HOST ?? HF_BASE;
 const headless = process.env.HEADLESS === '1';
@@ -258,10 +259,19 @@ try {
       reopenPanel = false,
       preloadExpected = false,
       prefix = null,
+      batch = null,
     } = {},
   ) {
-    if (prefix != null) {
-      await sw.evaluate((value) => chrome.storage.local.set({ prefixCache: value }), prefix);
+    if (prefix != null || batch != null) {
+      await sw.evaluate(
+        (patch) => chrome.storage.local.set(patch),
+        Object.fromEntries(
+          [
+            prefix != null ? ['prefixCache', prefix] : null,
+            batch != null ? ['batchMode', batch] : null,
+          ].filter(Boolean),
+        ),
+      );
     }
 
     if (closeOffscreen) {
@@ -539,73 +549,86 @@ try {
     return result;
   }
 
-  // 1) 冷：新 profile，无 Cache。modelCached 为 false，不触发预加载。
-  await runScenario('cold（无 Cache）', { expectLoad: true });
-  console.log(
-    '  modelCached:',
-    JSON.stringify(await sw.evaluate(() => chrome.storage.local.get('modelCached'))),
-  );
-  await restore();
+  // 1) 冷：新 profile，无 Cache（SKIP_COLD=1 可跳过冷/cache，直接热态 A/B）。
+  let cacheRun = null;
+  if (process.env.SKIP_COLD !== '1') {
+    await runScenario('cold（无 Cache）', { expectLoad: true });
+    console.log(
+      '  modelCached:',
+      JSON.stringify(await sw.evaluate(() => chrome.storage.local.get('modelCached'))),
+    );
+    await restore();
 
-  // 2) 关 offscreen、保留 Cache；重开面板触发预加载。
-  const cacheRun = await runScenario('cache + 预加载', {
-    closeOffscreen: true,
-    expectLoad: false,
-    reopenPanel: true,
-    preloadExpected: true,
-  });
-  await restore();
+    // 2) 关 offscreen、保留 Cache；重开面板触发预加载。
+    cacheRun = await runScenario('cache + 预加载', {
+      closeOffscreen: true,
+      expectLoad: false,
+      reopenPanel: true,
+      preloadExpected: true,
+    });
+    await restore();
+  } else {
+    // 直接预热模型，进入热态 A/B。
+    await runScenario('warmup', { expectLoad: true, prefix: true, batch: false });
+    await restore();
+  }
 
-  // 3) offscreen 存活；奇偶轮交换顺序，抵消 GPU 热漂移。
+    // 3) offscreen 存活；奇偶轮交换顺序，抵消 GPU 热漂移。
+  // 对比：逐段 + 前缀复用（原基线） vs 视口优先 + 张量级 batch=N（新路径）。
   for (let rep = 1; rep <= WARM_REPEATS; rep++) {
-    const order = rep % 2 === 1 ? [false, true] : [true, false];
-    for (const prefix of order) {
-      await runScenario(`warm ${prefix ? '前缀开启' : '前缀关闭'} #${rep}`, {
+    const order =
+      rep % 2 === 1
+        ? [
+            { name: 'warm 逐段+前缀', prefix: true, batch: false },
+            { name: 'warm 批处理+视口', prefix: true, batch: true },
+          ]
+        : [
+            { name: 'warm 批处理+视口', prefix: true, batch: true },
+            { name: 'warm 逐段+前缀', prefix: true, batch: false },
+          ];
+    for (const variant of order) {
+      await runScenario(`${variant.name} #${rep}`, {
         expectLoad: false,
         reopenPanel: true,
         preloadExpected: false,
-        prefix,
+        prefix: variant.prefix,
+        batch: variant.batch,
       });
       await restore();
     }
   }
 
   line('=== 对比 ===');
-  console.log('场景                 预热       推理 wall   prefill    decode     总计');
+  console.log('场景                 预热       推理 wall   首段完成   总计');
   for (const s of scenarios) {
     console.log(
       `${s.label.padEnd(20)} ${fmt(s.preloadMs).padStart(9)} ` +
-        `${fmt(s.inferenceWallMs).padStart(10)} ${fmt(s.engine.prefillMs).padStart(9)} ` +
-        `${fmt(s.engine.decodeMs).padStart(9)} ${fmt(s.totalMs).padStart(9)}`,
+        `${fmt(s.inferenceWallMs).padStart(10)} ${fmt(s.blocks.firstBlockMs).padStart(9)} ` +
+        `${fmt(s.totalMs).padStart(9)}`,
     );
   }
-  console.log(
-    `\nCache 命中校验: cache 场景新增模型请求 ${cacheRun.modelSource.count} 个` +
-      (cacheRun.modelSource.count === 0 ? ' ✅' : ' ❌ 仍走了模型源'),
-  );
-
-  const offRuns = scenarios.filter((s) => s.label.includes('前缀关闭'));
-  const onRuns = scenarios.filter((s) => s.label.includes('前缀开启'));
-  if (offRuns.length && onRuns.length) {
-    const off = offRuns.at(-1);
-    const on = onRuns.at(-1);
-    const a = off.trace.blocks.map((b) => b.text ?? '');
-    const b = on.trace.blocks.map((b) => b.text ?? '');
-    const same = a.length === b.length && a.every((t, i) => t === b[i]);
+  if (cacheRun) {
     console.log(
-      `\n前缀复用: 关闭 ${off.prefix.used}/${off.prefix.total} · ` +
-        `开启 ${on.prefix.used}/${on.prefix.total}`,
+      `\nCache 命中校验: cache 场景新增模型请求 ${cacheRun.modelSource.count} 个` +
+        (cacheRun.modelSource.count === 0 ? ' ✅' : ' ❌ 仍走了模型源'),
     );
-    console.log(`前缀输出与逐段一致: ${same ? '✅' : '❌'}（${a.length} vs ${b.length} 段）`);
-    if (!same) {
-      const diffs = a
-        .map((t, i) => [i, t, b[i]])
-        .filter(([i, t, u]) => t !== u)
-        .slice(0, 3);
-      for (const [i, t, u] of diffs) {
-        console.log(`  #${i}: 关闭=${(t || '').slice(0, 60)} | 开启=${(u || '').slice(0, 60)}`);
-      }
-    }
+  }
+
+  const serialRuns = scenarios.filter((s) => s.label.includes('逐段+前缀'));
+  const batchRuns = scenarios.filter((s) => s.label.includes('批处理+视口'));
+  if (serialRuns.length && batchRuns.length) {
+    const med = (arr) => {
+      const a = [...arr].sort((x, y) => x - y);
+      return a[Math.floor(a.length / 2)];
+    };
+    const serialWall = med(serialRuns.map((s) => s.inferenceWallMs));
+    const batchWall = med(batchRuns.map((s) => s.inferenceWallMs));
+    const speedup = serialWall / batchWall;
+    console.log(
+      `\n批处理 A/B（${serialRuns.length} 轮交替中位）: ` +
+        `逐段+前缀 ${fmt(serialWall)} → 批处理+视口 ${fmt(batchWall)}  ` +
+        `加速 ${speedup.toFixed(2)}×（节省 ${Math.round((1 - batchWall / serialWall) * 100)}%）`,
+    );
   }
 
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -625,7 +648,7 @@ try {
   );
   console.log(`\n原始时间线: ${outFile}`);
 
-  if (cacheRun.modelSource.count !== 0) process.exitCode = 1;
+  if (cacheRun && cacheRun.modelSource.count !== 0) process.exitCode = 1;
   if (scenarios.some((s) => s.blocks.failed > 0)) process.exitCode = 1;
 } catch (e) {
   console.error('\n运行出错:', e);

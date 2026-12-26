@@ -11,6 +11,7 @@ import {
 import { getSettings, isModelCached, markModelCached } from '../shared/settings';
 import { type Block, collectBlocks, shouldInsertInside, themeOf } from './blocks';
 import { FloatView } from './float';
+import { pickNextBatch } from './scheduler';
 
 export interface SessionDeps {
   doc: Document;
@@ -26,8 +27,10 @@ const IDLE: SessionState = { phase: 'idle', done: 0, total: 0 };
 
 export class PageTranslationSession {
   private state: SessionState = { ...IDLE };
-  private pending = new Map<number, { el: HTMLElement; buf: string }>();
+  private pending = new Map<number, { el: HTMLElement; buf: string; done?: boolean }>();
   private seq = 0;
+  private doneCount = 0;
+  private totalCount = 0;
   private cancelled = false;
   private reqId = `gt-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
   private target: TargetLanguage | null = null;
@@ -170,8 +173,10 @@ export class PageTranslationSession {
     void markModelCached().catch(() => {});
     if (this.cancelled) return this.stop();
 
-    // 3) 逐段串行翻译；chunk 只是提前显示
+    // 3) 视口优先 + 张量级 batch=N 翻译；batchMode 关闭时退回逐段串行。
     const blocks = collectBlocks(this.deps.doc, baseLangCode(target.code));
+    this.doneCount = 0;
+    this.totalCount = blocks.length;
     this.setState({
       phase: 'translating',
       done: 0,
@@ -189,54 +194,188 @@ export class PageTranslationSession {
 
     const settings = await getSettings().catch(() => null);
     const usePrefix = settings?.prefixCache !== false;
+    const useBatch = settings?.batchMode !== false;
 
-    for (let i = 0; i < blocks.length; i++) {
-      if (this.cancelled) return this.stop();
+    if (!useBatch) {
+      for (let i = 0; i < blocks.length; i++) {
+        if (this.cancelled) return this.stop();
+        const ok = await this.translateSingleBlock(blocks[i]!, target, usePrefix);
+        if (!ok) return this.stop();
+      }
+    } else {
+      const queue = blocks.map((block, id) => ({ id, block, text: block.text }));
+      const visibleIds = new Set<number>();
+      const win = this.deps.doc.defaultView;
+      const viewH = win?.innerHeight ?? 900;
+      const margin = 120;
+      for (const entry of queue) {
+        const rect = entry.block.el.getBoundingClientRect();
+        if (rect.bottom >= -margin && rect.top <= viewH + margin) {
+          visibleIds.add(entry.id);
+        }
+      }
 
-      const block = blocks[i]!;
-      const holder = this.mountHolder(block);
-      const seq = ++this.seq;
-      const pending = { el: holder, buf: '' };
-      this.pending.set(seq, pending);
-      this.float?.set(`${i + 1}/${blocks.length}`, true);
+      const idByEl = new Map<Element, number>(queue.map((entry) => [entry.block.el, entry.id]));
+      let io: IntersectionObserver | null = null;
+      if (typeof IntersectionObserver !== 'undefined') {
+        io = new IntersectionObserver(
+          (entries) => {
+            for (const e of entries) {
+              const id = idByEl.get(e.target);
+              if (id == null) continue;
+              if (e.isIntersecting) visibleIds.add(id);
+              else visibleIds.delete(id);
+            }
+          },
+          { rootMargin: `${margin}px 0px` },
+        );
+        for (const entry of queue) io.observe(entry.block.el);
+      }
 
-      let result: any;
       try {
-        result = await this.deps.sendEngine({
-          to: 'engine',
-          type: 'translate',
-          reqId: this.reqId,
-          seq,
-          text: block.text,
-          target: target.prompt,
-          usePrefix,
-        });
-      } catch (e) {
-        result = { ok: false, error: String((e as Error)?.message ?? e) };
-      }
-      this.pending.delete(seq);
-      if (this.cancelled || result?.aborted) {
-        if (holder.dataset.gtState !== 'done') holder.remove();
-        return this.stop();
-      }
+        while (queue.length > 0) {
+          if (this.cancelled) return this.stop();
+          const picked = pickNextBatch(queue, visibleIds);
+          if (!picked?.items.length) break;
 
-      if (result?.ok) {
-        holder.textContent = result.text;
-        holder.dataset.gtState = 'done';
-        holder.title = `${result.chunks} 块 · ${result.ms}ms`;
-        if (result.stats) holder.dataset.gtStats = JSON.stringify(result.stats);
-        holder.dataset.gtPrefix = result.prefix ? '1' : '0';
-      } else {
-        holder.textContent = `（翻译失败：${result?.error ?? '未知错误'}）`;
-        holder.dataset.gtState = 'error';
-      }
+          const pickedIds = new Set(picked.items.map((x) => x.id));
+          for (let i = queue.length - 1; i >= 0; i--) {
+            if (pickedIds.has(queue[i]!.id)) {
+              const removed = queue.splice(i, 1)[0]!;
+              io?.unobserve(removed.block.el);
+              visibleIds.delete(removed.id);
+            }
+          }
 
-      this.setState({ ...this.state, done: i + 1, total: blocks.length });
+          if (picked.items.length === 1) {
+            const ok = await this.translateSingleBlock(picked.items[0]!.block, target, usePrefix);
+            if (!ok) return this.stop();
+          } else {
+            const ok = await this.translateBlockBatch(
+              picked.items.map((x) => x.block),
+              target,
+              usePrefix,
+            );
+            if (!ok) return this.stop();
+          }
+        }
+      } finally {
+        io?.disconnect();
+      }
     }
 
     this.setState({ phase: 'done', done: blocks.length, total: blocks.length, target });
     this.float?.set('已翻译 · 点此还原');
     return this.getState();
+  }
+
+  private async translateSingleBlock(
+    block: Block,
+    target: TargetLanguage,
+    usePrefix: boolean,
+  ): Promise<boolean> {
+    const holder = this.mountHolder(block);
+    const seq = ++this.seq;
+    this.pending.set(seq, { el: holder, buf: '' });
+    this.float?.set(`${this.doneCount}/${this.totalCount}`, true);
+
+    let result: any;
+    try {
+      result = await this.deps.sendEngine({
+        to: 'engine',
+        type: 'translate',
+        reqId: this.reqId,
+        seq,
+        text: block.text,
+        target: target.prompt,
+        usePrefix,
+      });
+    } catch (e) {
+      result = { ok: false, error: String((e as Error)?.message ?? e) };
+    }
+    this.pending.delete(seq);
+    if (this.cancelled || result?.aborted) {
+      if (holder.dataset.gtState !== 'done') holder.remove();
+      return false;
+    }
+
+    if (result?.ok) {
+      holder.textContent = result.text;
+      holder.title = `${result.chunks} 块 · ${result.ms}ms`;
+      if (result.stats) holder.dataset.gtStats = JSON.stringify(result.stats);
+      holder.dataset.gtPrefix = result.prefix ? '1' : '0';
+      holder.dataset.gtState = 'done';
+    } else {
+      holder.textContent = `（翻译失败：${result?.error ?? '未知错误'}）`;
+      holder.dataset.gtState = 'error';
+    }
+
+    this.doneCount += 1;
+    this.setState({ ...this.state, done: this.doneCount, total: this.totalCount });
+    this.float?.set(`${this.doneCount}/${this.totalCount}`, true);
+    return true;
+  }
+
+  private async translateBlockBatch(
+    blocks: Block[],
+    target: TargetLanguage,
+    usePrefix: boolean,
+  ): Promise<boolean> {
+    const slots = blocks.map((block) => {
+      const holder = this.mountHolder(block);
+      const seq = ++this.seq;
+      const entry = { el: holder, buf: '', done: false };
+      this.pending.set(seq, entry);
+      return { block, holder, seq, entry };
+    });
+    this.float?.set(`${this.doneCount}/${this.totalCount}`, true);
+
+    let result: any;
+    try {
+      result = await this.deps.sendEngine({
+        to: 'engine',
+        type: 'translate-batch',
+        reqId: this.reqId,
+        items: slots.map((s) => ({ seq: s.seq, text: s.block.text })),
+        target: target.prompt,
+        usePrefix,
+      });
+    } catch (e) {
+      result = { ok: false, error: String((e as Error)?.message ?? e) };
+    }
+
+    const bySeq = new Map<number, any>();
+    for (const r of result?.results ?? []) {
+      if (r && typeof r.seq === 'number') bySeq.set(r.seq, r);
+    }
+
+    const aborted = this.cancelled || Boolean(result?.aborted);
+    for (const slot of slots) {
+      this.pending.delete(slot.seq);
+      if (aborted) {
+        if (slot.holder.dataset.gtState !== 'done') slot.holder.remove();
+        continue;
+      }
+      if (slot.entry.done) continue;
+      const slotRes = bySeq.get(slot.seq);
+      if (result?.ok && slotRes && !slotRes.aborted) {
+        slot.holder.textContent = slotRes.text;
+        slot.holder.title = `${slotRes.chunks} 块 · ${slotRes.ms}ms`;
+        if (slotRes.stats) slot.holder.dataset.gtStats = JSON.stringify(slotRes.stats);
+        slot.holder.dataset.gtPrefix = slotRes.prefix ? '1' : '0';
+        slot.holder.dataset.gtState = 'done';
+      } else {
+        slot.holder.textContent = `（翻译失败：${result?.error ?? '未知错误'}）`;
+        slot.holder.dataset.gtState = 'error';
+      }
+      slot.entry.done = true;
+      this.doneCount += 1;
+    }
+
+    if (aborted) return false;
+    this.setState({ ...this.state, done: this.doneCount, total: this.totalCount });
+    this.float?.set(`${this.doneCount}/${this.totalCount}`, true);
+    return true;
   }
 
   stop(): SessionState {
@@ -283,10 +422,25 @@ export class PageTranslationSession {
 
     if (msg.type === 'chunk' && msg.reqId === this.reqId) {
       const pending = this.pending.get(msg.seq);
-      if (!pending) return;
+      if (!pending || pending.done) return;
       pending.buf += msg.delta;
       pending.el.textContent = pending.buf;
       pending.el.dataset.gtState = 'streaming';
+      return;
+    }
+
+    if (msg.type === 'slot-done' && msg.reqId === this.reqId) {
+      const pending = this.pending.get(msg.seq);
+      if (!pending || pending.done || this.cancelled) return;
+      pending.done = true;
+      pending.el.textContent = msg.text;
+      pending.el.title = `${msg.chunks} 块 · ${msg.ms}ms`;
+      pending.el.dataset.gtStats = JSON.stringify(msg.stats);
+      pending.el.dataset.gtPrefix = '0';
+      pending.el.dataset.gtState = 'done';
+      this.doneCount += 1;
+      this.setState({ ...this.state, done: this.doneCount, total: this.totalCount });
+      this.float?.set(`${this.doneCount}/${this.totalCount}`, true);
     }
   }
 

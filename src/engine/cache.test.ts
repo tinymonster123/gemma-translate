@@ -53,6 +53,15 @@ describe('ReusableCache', () => {
     expect(cache.get_seq_length()).toBe(20);
   });
 
+  it('空缓存没有任何可枚举属性，避免干扰 transformers.js 的 Object.keys 判断', () => {
+    const cache = new ReusableCache();
+    expect(Object.keys(cache)).toEqual([]);
+    const p0 = gpuTensor(20);
+    cache.update({ 'past_key_values.0.key': p0 });
+    cache.protect({ 'past_key_values.0.key': p0 });
+    expect(Object.keys(cache)).toEqual(['past_key_values.0.key']);
+  });
+
   it('dispose 释放包含前缀在内的所有 GPU 张量且不重复释放', () => {
     const cache = new ReusableCache();
     const p0 = gpuTensor(20);

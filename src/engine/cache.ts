@@ -17,13 +17,15 @@ function disposeIfGpu(value: unknown): void {
 export class ReusableCache {
   [key: string]: any;
 
-  private readonly protectedValues = new Set<unknown>();
+  // 必须使用 ES 私有字段而非 TS private 属性：transformers.js 通过 Object.keys(cache)
+  // 判断 cache 是否为空并遍历张量，任何可枚举自有属性都会破坏 prefix cache 初始化。
+  #protectedValues = new Set<unknown>();
 
   /** 标记一批不可在 update/reset 中被释放的前缀张量。 */
   protect(entries: Record<string, unknown>): void {
-    this.protectedValues.clear();
+    this.#protectedValues.clear();
     for (const value of Object.values(entries)) {
-      if (value != null) this.protectedValues.add(value);
+      if (value != null) this.#protectedValues.add(value);
     }
   }
 
@@ -40,7 +42,7 @@ export class ReusableCache {
   update(entries: Record<string, unknown>): void {
     for (const [key, next] of Object.entries(entries)) {
       const prev = this[key];
-      if (prev !== undefined && prev !== next && !this.protectedValues.has(prev)) {
+      if (prev !== undefined && prev !== next && !this.#protectedValues.has(prev)) {
         disposeIfGpu(prev);
       }
       this[key] = next;
@@ -53,7 +55,7 @@ export class ReusableCache {
       if (!key.startsWith('past_key_values.')) continue;
       const cur = this[key];
       const base = prefix[key];
-      if (cur !== base && !this.protectedValues.has(cur)) {
+      if (cur !== base && !this.#protectedValues.has(cur)) {
         disposeIfGpu(cur);
       }
       if (key in prefix) {
@@ -79,12 +81,12 @@ export class ReusableCache {
       }
       delete this[key];
     }
-    for (const value of this.protectedValues) {
+    for (const value of this.#protectedValues) {
       if (!disposed.has(value)) {
         disposeIfGpu(value);
         disposed.add(value);
       }
     }
-    this.protectedValues.clear();
+    this.#protectedValues.clear();
   }
 }

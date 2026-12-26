@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Understanding Memory Bandwidth in Modern GPUs</title>
+    <style>
+      body {
+        max-width: 700px;
+        margin: 48px auto;
+        padding: 0 24px 80px;
+        font: 18px/1.8 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        color: #1f2328;
+      }
+      p {
+        margin: 0 0 28px;
+      }
+    </style>
+  </head>
+  <body>
+    <article>
+      <p>Modern graphics processors contain thousands of arithmetic units that sit idle whenever data fails to arrive quickly enough from main memory. In autoregressive language model decoding, every generated token requires scanning the full set of quantized weights once.</p>
+      <p>Because each forward step reads gigabytes of parameters to produce a single vector of logits, arithmetic intensity stays far below the hardware ridge point. Adding faster tensor cores barely changes token latency when the memory bus is already saturated.</p>
+      <p>Quantizing weights from sixteen-bit floating point down to four-bit blocks cuts the transfer volume roughly in half compared to eight-bit storage, yet dequantization kernels still struggle when small projection widths launch too few threadgroups to hide latency.</p>
+      <p>On unified-memory laptops, the browser shares the same physical memory controller across display composition, host JavaScript execution, and compute shaders. Any temporary buffer left undisposed quietly shrinks the headroom available for subsequent page loads.</p>
+      <p>Prefill behaves differently from single-token decode because dozens of prompt positions share each weight fetch inside a single matrix multiplication. Once the prompt finishes, however, sequential token generation drops straight back to the bandwidth ceiling.</p>
+      <p>Batching several independent paragraphs into one tensor forward lets the decoder amortize weight reads across multiple sequences at once. Instead of streaming the entire parameter file once per paragraph, the runtime reuses the same loaded tile across the batch.</p>
+      <p>Real web pages rarely consist of uniform sentences, so naive batching pays a steep tail penalty whenever a short navigation heading shares a batch with a dense paragraph. Once the heading finishes early, the remaining slot keeps stepping at the higher batch cost.</p>
+      <p>Grouping off-screen paragraphs by length keeps every slot inside a batch finishing near the same step, avoiding wasted compute on idle lanes. Meanwhile, paragraphs already inside the visible viewport use a smaller batch size to keep streaming responsive.</p>
+      <p>In WebGPU runtimes, kernel selection thresholds can introduce abrupt latency cliffs when the effective matrix height crosses an internal boundary. Profiling individual dispatches with hardware timestamp queries exposes which shader variant caused the regression.</p>
+      <p>Wide-tile matrix multiplication shaders achieve high throughput when output widths are large, but narrow projections produce only a handful of workgroups. Under-occupying a ten-core GPU leaves most execution units waiting on stalled memory transactions.</p>
+      <p>Avoiding the narrow cliff region just above the kernel switch threshold preserves smooth interactive streaming on visible text while reserving wide tiles for larger background batches where enough parallel sequences exist to amortize the fixed overhead.</p>
+      <p>Careful KV cache lifecycle management matters just as much as kernel throughput in long-lived browser extensions. Reusing a precomputed system prompt prefix saves repeated prefill work, provided overwritten step buffers are freed immediately after each token.</p>
+      <p>When a user clicks stop or closes a browser tab mid-generation, aborting only on the page side leaves the offscreen worker running until the current sentence reaches its token limit. Wiring a real stopping criterion halts GPU work on the very next step.</p>
+      <p>Serializing inference requests inside the offscreen engine prevents two tabs from racing over shared KV cache buffers or competing for the same WebGPU command queue. Adding an idle disposal timer also returns gigabytes of memory after translation finishes.</p>
+      <p>Evaluating every optimization against clean alternating A/B runs guards against thermal throttling and background load noise. Recording per-paragraph timings alongside total wall clock time makes tradeoffs between first-token latency and throughput explicit.</p>
+      <p>Taken together, disciplined measurement, explicit resource lifetimes, and hardware-aware batch scheduling allow billion-parameter translation models to run entirely offline inside a standard browser without freezing tabs or exhausting device memory.</p>
+    </article>
+  </body>
+</html>

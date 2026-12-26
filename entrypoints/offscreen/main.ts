@@ -9,6 +9,7 @@ import {
   MODEL_ID,
   setModelHost,
   translate,
+  translateBatch,
   warmup,
 } from '../../src/engine/runtime';
 import { type EngineEvent, isEngineRequest } from '../../src/shared/protocol';
@@ -270,6 +271,40 @@ browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               prefix: r.prefix,
               deltaCount: r.deltaCount,
               firstDeltaMs: r.firstDeltaMs,
+            });
+          } finally {
+            activeControllers.delete(key);
+          }
+          return;
+        }
+
+        case 'translate-batch': {
+          const { reqId, items, target, usePrefix } = msg;
+          const controller = new AbortController();
+          const key = `${reqId}:batch:${items[0]?.seq ?? 0}`;
+          activeControllers.set(key, { controller, reqId, tabId: senderTabId });
+          try {
+            await ensureLoaded();
+            if (controller.signal.aborted) {
+              sendResponse({ ok: true, aborted: true, results: [] });
+              return;
+            }
+            const results = await enqueueInference(() =>
+              translateBatch({
+                items,
+                target,
+                usePrefix,
+                signal: controller.signal,
+                onSlotDelta: (seq, delta) =>
+                  broadcast({ from: 'engine', type: 'chunk', reqId, seq, delta }, senderTabId),
+                onSlotDone: (info) =>
+                  broadcast({ from: 'engine', type: 'slot-done', reqId, ...info }, senderTabId),
+              }),
+            );
+            sendResponse({
+              ok: true,
+              aborted: controller.signal.aborted,
+              results,
             });
           } finally {
             activeControllers.delete(key);

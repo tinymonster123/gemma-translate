@@ -5,6 +5,7 @@ import {
   TextStreamer,
 } from '@huggingface/transformers';
 import type { BenchRun } from '../shared/protocol';
+import { alignBatchTokenIds, BatchTextStreamer, StickyBatchEosCriteria } from './batch';
 import { ReusableCache } from './cache';
 import { configure, DEVICE, DTYPE, MODEL_ID } from './source';
 import {
@@ -31,6 +32,239 @@ export interface LoadResult {
   ms: number;
 }
 
+export interface TranslateBatchItem {
+  seq: number;
+  text: string;
+}
+
+export interface TranslateBatchArgs {
+  items: TranslateBatchItem[];
+  target: string;
+  usePrefix?: boolean;
+  signal?: AbortSignal;
+  onSlotDelta?: (seq: number, delta: string) => void;
+  onSlotDone?: (info: {
+    seq: number;
+    text: string;
+    chunks: number;
+    ms: number;
+    stats: TimingSummary;
+  }) => void;
+}
+
+export interface TranslateBatchSlotResult extends TranslateResult {
+  seq: number;
+  aborted: boolean;
+}
+
+function resolveEosTokenIds(): number[] {
+  const raw =
+    generator?.model?.generation_config?.eos_token_id ??
+    generator?.model?.config?.eos_token_id ??
+    generator?.tokenizer?.eos_token_id;
+  if (Array.isArray(raw) && raw.length) return raw.map(Number);
+  if (typeof raw === 'number') return [raw];
+  return [1, 106, 50];
+}
+
+/**
+ * 张量级 batch=N 翻译：将多段单块文本左填充拼成 [B, S] 一次 prefill + 同步 decode，
+ * 每个槽位独立流式回调、命中 EOS 立即完成并忽略后续尾随 token。
+ */
+export async function translateBatch({
+  items,
+  target,
+  usePrefix,
+  signal,
+  onSlotDelta,
+  onSlotDone,
+}: TranslateBatchArgs): Promise<TranslateBatchSlotResult[]> {
+  if (!items.length) return [];
+  if (!generator) await load();
+
+  // 单段直接复用 translate()（保留 system prompt KV 前缀复用）。
+  if (items.length === 1) {
+    const only = items[0]!;
+    const r = await translate({
+      text: only.text,
+      target,
+      usePrefix,
+      signal,
+      onDelta: (delta) => onSlotDelta?.(only.seq, delta),
+    });
+    if (!signal?.aborted) {
+      onSlotDone?.({
+        seq: only.seq,
+        text: r.text,
+        chunks: r.chunks,
+        ms: r.ms,
+        stats: r.stats,
+      });
+    }
+    return [{ seq: only.seq, aborted: Boolean(signal?.aborted), ...r }];
+  }
+
+  const resultsBySeq = new Map<number, TranslateBatchSlotResult>();
+  const singleItems: Array<{ item: TranslateBatchItem; chunk: string }> = [];
+  const multiItems: TranslateBatchItem[] = [];
+
+  for (const item of items) {
+    const chunks = splitText(item.text);
+    if (chunks.length === 1) singleItems.push({ item, chunk: chunks[0]! });
+    else multiItems.push(item);
+  }
+
+  // 单块条目 >= 2 才走真正的张量批处理；否则回落串行 translate。
+  if (singleItems.length === 1) {
+    multiItems.unshift(singleItems[0]!.item);
+    singleItems.length = 0;
+  }
+
+  if (singleItems.length >= 2 && !signal?.aborted) {
+    const tokenizer = generator.tokenizer;
+    const sequences = singleItems.map(({ chunk }) => {
+      const prompt = tokenizer.apply_chat_template(buildMessages(chunk, target), {
+        tokenize: false,
+        add_generation_prompt: true,
+      });
+      return tokenizer.encode(prompt, { add_special_tokens: false }) as number[];
+    });
+
+    const newlineIds = tokenizer.encode('\n', { add_special_tokens: false }) as number[];
+    const turnEndIds = tokenizer.encode('<turn|>', { add_special_tokens: false }) as number[];
+    const fillTokenId = newlineIds[0] ?? 107;
+    const insertAfterTokenId = turnEndIds[0] ?? 106;
+    const { input_ids, attention_mask, promptLength } = alignBatchTokenIds(sequences, {
+      insertAfterTokenId,
+      fillTokenId,
+    });
+
+    const slotMaxTokens = singleItems.map(({ chunk }) => maxNewTokens(chunk.length));
+    const batchMaxNewTokens = Math.max(...slotMaxTokens);
+    const eosIds = resolveEosTokenIds();
+    const t0 = performance.now();
+
+    const stopper = new InterruptableStoppingCriteria();
+    const stoppingCriteria = new StoppingCriteriaList();
+    stoppingCriteria.push(stopper);
+    stoppingCriteria.push(
+      new StickyBatchEosCriteria(singleItems.length, eosIds, promptLength, slotMaxTokens),
+    );
+    const onAbort = () => stopper.interrupt();
+    if (signal?.aborted) stopper.interrupt();
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const streamer = new BatchTextStreamer(tokenizer, {
+      batchSize: singleItems.length,
+      eosTokenIds: eosIds,
+      slotMaxNewTokens: slotMaxTokens,
+      startedAt: t0,
+      signal,
+      onSlotDelta: (slot, delta) => {
+        const entry = singleItems[slot];
+        if (entry) onSlotDelta?.(entry.item.seq, delta);
+      },
+      onSlotDone: (info) => {
+        const entry = singleItems[info.slot];
+        if (!entry) return;
+        const stats = summarizeTimings([
+          { ms: info.ms, tokens: info.tokens, firstTokenMs: info.firstTokenMs },
+        ]);
+        onSlotDone?.({
+          seq: entry.item.seq,
+          text: info.text,
+          chunks: 1,
+          ms: info.ms,
+          stats,
+        });
+      },
+    });
+
+    try {
+      await generator.model.generate({
+        input_ids,
+        attention_mask,
+        max_new_tokens: batchMaxNewTokens,
+        do_sample: false,
+        repetition_penalty: 1.15,
+        no_repeat_ngram_size: 6,
+        stopping_criteria: stoppingCriteria,
+        streamer,
+      });
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+
+    const sums = streamer.summaries();
+    for (let slot = 0; slot < singleItems.length; slot++) {
+      const entry = singleItems[slot]!;
+      const sum = sums[slot]!;
+      const stats = summarizeTimings([
+        { ms: sum.ms, tokens: sum.tokens, firstTokenMs: sum.firstTokenMs },
+      ]);
+      resultsBySeq.set(entry.item.seq, {
+        seq: entry.item.seq,
+        aborted: Boolean(signal?.aborted),
+        text: sum.text,
+        chunks: 1,
+        ms: sum.ms,
+        stats,
+        prefix: false,
+        deltaCount: sum.deltaCount,
+        firstDeltaMs: sum.firstDeltaMs,
+      });
+    }
+  }
+
+  for (const item of multiItems) {
+    if (signal?.aborted) {
+      resultsBySeq.set(item.seq, {
+        seq: item.seq,
+        aborted: true,
+        text: '',
+        chunks: 0,
+        ms: 0,
+        stats: summarizeTimings([]),
+        prefix: false,
+        deltaCount: 0,
+        firstDeltaMs: null,
+      });
+      continue;
+    }
+    const r = await translate({
+      text: item.text,
+      target,
+      usePrefix,
+      signal,
+      onDelta: (delta) => onSlotDelta?.(item.seq, delta),
+    });
+    if (!signal?.aborted) {
+      onSlotDone?.({
+        seq: item.seq,
+        text: r.text,
+        chunks: r.chunks,
+        ms: r.ms,
+        stats: r.stats,
+      });
+    }
+    resultsBySeq.set(item.seq, { seq: item.seq, aborted: Boolean(signal?.aborted), ...r });
+  }
+
+  return items.map(
+    (item) =>
+      resultsBySeq.get(item.seq) ?? {
+        seq: item.seq,
+        aborted: Boolean(signal?.aborted),
+        text: '',
+        chunks: 0,
+        ms: 0,
+        stats: summarizeTimings([]),
+        prefix: false,
+        deltaCount: 0,
+        firstDeltaMs: null,
+      },
+  );
+}
 export interface TranslateArgs {
   text: string;
   target: string;

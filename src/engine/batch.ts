@@ -1,0 +1,233 @@
+import { BaseStreamer, StoppingCriteria, Tensor, TextStreamer } from '@huggingface/transformers';
+
+/**
+ * 将同批多条已分词的 prompt 对齐到等长且零 left-padding（attention_mask 全 1）。
+ *
+ * 上游 onnx-community/gemma-4-E2B-it-ONNX 的 23/35 层（layers 4/9/14 及 15..34 共享层）
+ * 未使用 attention_mask，而是直接用 `position_ids >= Range(0, T)` 构造因果掩码；
+ * 一旦存在左侧 `<pad>`（attention_mask=0），这些层会误看 pad 并遮蔽用户原文末尾的真实 token。
+ * 在 system turn 的 `<turn|>` 之后插入中性换行 token（`\n`）补齐长度，可令所有 35 层的
+ * 因果掩码完全一致且不截断任何用户输入。
+ */
+export function alignBatchTokenIds(
+  sequences: number[][],
+  { insertAfterTokenId, fillTokenId }: { insertAfterTokenId: number; fillTokenId: number },
+): { input_ids: Tensor; attention_mask: Tensor; promptLength: number } {
+  const batchSize = sequences.length;
+  const maxLen = sequences.reduce((m, s) => Math.max(m, s.length), 0);
+  const flatIds = new BigInt64Array(batchSize * maxLen);
+  const flatMask = new BigInt64Array(batchSize * maxLen);
+  flatMask.fill(1n);
+
+  for (let b = 0; b < batchSize; b++) {
+    const seq = sequences[b]!;
+    const pad = maxLen - seq.length;
+    const offset = b * maxLen;
+    if (pad === 0) {
+      for (let i = 0; i < seq.length; i++) flatIds[offset + i] = BigInt(seq[i]!);
+      continue;
+    }
+    // 找到第一处 `<turn|>`（system 轮结束），在其后插入 pad 个 `\n`。
+    const splitIdx = seq.indexOf(insertAfterTokenId);
+    const insertPos = splitIdx >= 0 ? splitIdx + 1 : 0;
+    let cursor = offset;
+    for (let i = 0; i < insertPos; i++) flatIds[cursor++] = BigInt(seq[i]!);
+    for (let p = 0; p < pad; p++) flatIds[cursor++] = BigInt(fillTokenId);
+    for (let i = insertPos; i < seq.length; i++) flatIds[cursor++] = BigInt(seq[i]!);
+  }
+
+  return {
+    input_ids: new Tensor('int64', flatIds, [batchSize, maxLen]),
+    attention_mask: new Tensor('int64', flatMask, [batchSize, maxLen]),
+    promptLength: maxLen,
+  };
+}
+
+export interface BatchSlotDone {
+  slot: number;
+  text: string;
+  tokens: number;
+  ms: number;
+  firstTokenMs: number | null;
+}
+
+/**
+ * 批量生成的粘性 EOS + 分槽位上限停止准则。
+ *
+ * transformers.js 内置的 EosTokenCriteria 只检查 `ids.at(-1)` 是否恰好在同一步都是 EOS；
+ * batch 中各段长度不同，短段先吐 EOS 后下一步可能再吐非 EOS，导致整批永远不停直到 max_new_tokens。
+ * 这里记录每个槽位一旦命中任意 EOS 或达到该槽位自己的 maxNewTokens 即永久标记完成。
+ */
+export class StickyBatchEosCriteria extends StoppingCriteria {
+  private readonly eosSet: Set<bigint>;
+  private readonly finished: boolean[];
+
+  constructor(
+    batchSize: number,
+    eosTokenIds: number[],
+    private readonly promptLength: number,
+    private readonly slotMaxNewTokens: number[],
+  ) {
+    super();
+    this.eosSet = new Set(eosTokenIds.map((id) => BigInt(id)));
+    this.finished = new Array(batchSize).fill(false);
+  }
+
+  override _call(input_ids: Array<Array<number | bigint>>, _scores?: number[][]): boolean[] {
+    for (let i = 0; i < input_ids.length; i++) {
+      if (this.finished[i]) continue;
+      const seq = input_ids[i]!;
+      const generated = seq.length - this.promptLength;
+      if (generated <= 0) continue;
+      const last = BigInt(seq[seq.length - 1]!);
+      const cap = this.slotMaxNewTokens[i] ?? Number.POSITIVE_INFINITY;
+      if (this.eosSet.has(last) || generated >= cap) {
+        this.finished[i] = true;
+      }
+    }
+    return [...this.finished];
+  }
+}
+
+export interface BatchTextStreamerOptions {
+  batchSize: number;
+  eosTokenIds: number[];
+  slotMaxNewTokens: number[];
+  startedAt: number;
+  signal?: AbortSignal;
+  onSlotDelta?: (slot: number, delta: string) => void;
+  onSlotDone?: (info: BatchSlotDone) => void;
+}
+
+export interface BatchSlotSummary {
+  text: string;
+  tokens: number;
+  ms: number;
+  firstTokenMs: number | null;
+  deltaCount: number;
+  firstDeltaMs: number | null;
+}
+
+/**
+ * 面向 batch > 1 的分槽位流式解码器。
+ *
+ * TextStreamer 仅支持 batch=1；这里为每个槽位维护独立的 TextStreamer 和完成态：
+ * 一旦某个槽位吐出 EOS（或达到自身上限），立即 flush 并回调 onSlotDone，
+ * 后续整批继续为其他长段解码时忽略该槽位的尾随 token。
+ */
+export class BatchTextStreamer extends BaseStreamer {
+  private readonly eosSet: Set<bigint>;
+  private readonly streamers: TextStreamer[];
+  private readonly finished: boolean[];
+  private readonly texts: string[];
+  private readonly tokens: number[];
+  private readonly firstTokenMs: Array<number | null>;
+  private readonly doneMs: Array<number | null>;
+  private readonly deltaCounts: number[];
+  private readonly firstDeltaMs: Array<number | null>;
+  private nextTokensArePrompt = true;
+
+  constructor(
+    tokenizer: any,
+    private readonly opts: BatchTextStreamerOptions,
+  ) {
+    super();
+    const { batchSize, eosTokenIds, startedAt, signal, onSlotDelta } = opts;
+    this.eosSet = new Set(eosTokenIds.map((id) => BigInt(id)));
+    this.finished = new Array(batchSize).fill(false);
+    this.texts = new Array(batchSize).fill('');
+    this.tokens = new Array(batchSize).fill(0);
+    this.firstTokenMs = new Array(batchSize).fill(null);
+    this.doneMs = new Array(batchSize).fill(null);
+    this.deltaCounts = new Array(batchSize).fill(0);
+    this.firstDeltaMs = new Array(batchSize).fill(null);
+
+    this.streamers = Array.from({ length: batchSize }, (_, slot) => {
+      const s = new TextStreamer(tokenizer, {
+        skip_prompt: false,
+        skip_special_tokens: true,
+        callback_function: (delta: string) => {
+          if (!delta || signal?.aborted) return;
+          this.deltaCounts[slot]! += 1;
+          if (this.firstDeltaMs[slot] == null) {
+            this.firstDeltaMs[slot] = Math.round(performance.now() - startedAt);
+          }
+          this.texts[slot] += delta;
+          onSlotDelta?.(slot, delta);
+        },
+      });
+      // 我们只把生成出来的单步 token 喂给子 streamer，跳过它的 prompt 阶段。
+      s.next_tokens_are_prompt = false;
+      return s;
+    });
+  }
+
+  override put(value: bigint[][]): void {
+    if (this.nextTokensArePrompt) {
+      this.nextTokensArePrompt = false;
+      return;
+    }
+    const now = performance.now();
+    for (let slot = 0; slot < this.opts.batchSize; slot++) {
+      if (this.finished[slot]) continue;
+      const row = value[slot];
+      if (!row?.length) continue;
+
+      for (const tok of row) {
+        if (this.finished[slot]) break;
+        if (this.eosSet.has(tok)) {
+          this.finishSlot(slot, now);
+          break;
+        }
+        this.tokens[slot]! += 1;
+        if (this.firstTokenMs[slot] == null) {
+          this.firstTokenMs[slot] = Math.round(now - this.opts.startedAt);
+        }
+        this.streamers[slot]!.put([[tok]]);
+
+        const cap = this.opts.slotMaxNewTokens[slot] ?? Number.POSITIVE_INFINITY;
+        if (this.tokens[slot]! >= cap) {
+          this.finishSlot(slot, now);
+          break;
+        }
+      }
+    }
+  }
+
+  override end(): void {
+    const now = performance.now();
+    for (let slot = 0; slot < this.opts.batchSize; slot++) {
+      if (!this.finished[slot]) {
+        this.finishSlot(slot, now);
+      }
+    }
+  }
+
+  private finishSlot(slot: number, now: number): void {
+    this.finished[slot] = true;
+    this.streamers[slot]!.end();
+    const ms = Math.round(now - this.opts.startedAt);
+    this.doneMs[slot] = ms;
+    if (!this.opts.signal?.aborted) {
+      this.opts.onSlotDone?.({
+        slot,
+        text: this.texts[slot]!.trim(),
+        tokens: this.tokens[slot]!,
+        ms,
+        firstTokenMs: this.firstTokenMs[slot]!,
+      });
+    }
+  }
+
+  summaries(): BatchSlotSummary[] {
+    const fallbackMs = Math.round(performance.now() - this.opts.startedAt);
+    return Array.from({ length: this.opts.batchSize }, (_, slot) => ({
+      text: this.texts[slot]!.trim(),
+      tokens: this.tokens[slot]!,
+      ms: this.doneMs[slot] ?? fallbackMs,
+      firstTokenMs: this.firstTokenMs[slot]!,
+      deltaCount: this.deltaCounts[slot]!,
+      firstDeltaMs: this.firstDeltaMs[slot]!,
+    }));
+  }
+}
