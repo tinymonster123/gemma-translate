@@ -71,7 +71,7 @@ export interface Result<T> {
 export type BgRequest =
   | { to: 'bg'; type: 'engine:ensure' }
   /** offscreen 不能直接给 content script 发消息，必须由 SW 用 tabs.sendMessage 转发 */
-  | { to: 'bg'; type: 'engine:relay'; tabId: number; event: EngineEvent };
+  | { to: 'bg'; type: 'engine:relay'; tabId?: number; tabIds?: number[]; event: EngineEvent };
 
 // ── background → page ───────────────────────────────────────────
 // 点插件图标只做一件事：让页面里的悬浮面板显示/隐藏。
@@ -83,6 +83,8 @@ export type EngineRequest =
   | { to: 'engine'; type: 'config'; modelHost: string | null; relayTabId?: number | null }
   | { to: 'engine'; type: 'ensure' }
   | { to: 'engine'; type: 'warmup'; target?: string; usePrefix?: boolean }
+  | { to: 'engine'; type: 'abort'; reqId?: string }
+  | { to: 'engine'; type: 'tab-closed'; tabId: number }
   | {
       to: 'engine';
       type: 'translate';

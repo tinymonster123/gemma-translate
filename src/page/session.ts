@@ -188,7 +188,7 @@ export class PageTranslationSession {
     }
 
     const settings = await getSettings().catch(() => null);
-    const usePrefix = settings?.prefixCache === true;
+    const usePrefix = settings?.prefixCache !== false;
 
     for (let i = 0; i < blocks.length; i++) {
       if (this.cancelled) return this.stop();
@@ -215,6 +215,10 @@ export class PageTranslationSession {
         result = { ok: false, error: String((e as Error)?.message ?? e) };
       }
       this.pending.delete(seq);
+      if (this.cancelled || result?.aborted) {
+        if (holder.dataset.gtState !== 'done') holder.remove();
+        return this.stop();
+      }
 
       if (result?.ok) {
         holder.textContent = result.text;
@@ -237,7 +241,12 @@ export class PageTranslationSession {
 
   stop(): SessionState {
     this.cancelled = true;
+    // 移除未完成的占位/流式块，保证「继续翻译」会重翻这一段而不是留下半截。
+    for (const { el } of this.pending.values()) {
+      if (el.dataset.gtState !== 'done') el.remove();
+    }
     this.pending.clear();
+    void this.deps.sendEngine({ to: 'engine', type: 'abort', reqId: this.reqId }).catch(() => {});
     this.setState({ phase: 'stopped', target: this.target, message: '已停止' });
     this.float?.set('已停止 · 点此继续');
     return this.getState();
@@ -246,6 +255,7 @@ export class PageTranslationSession {
   restore(): SessionState {
     this.cancelled = true;
     this.pending.clear();
+    void this.deps.sendEngine({ to: 'engine', type: 'abort', reqId: this.reqId }).catch(() => {});
     for (const node of this.deps.doc.querySelectorAll('[data-gt]')) node.remove();
     this.target = null;
     this.setState({

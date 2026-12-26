@@ -377,15 +377,21 @@ try {
   console.log('  关闭后上下文:', closedContexts.join(', '));
   check('offscreen 已关闭（准备冷启动）', !closedContexts.includes('OFFSCREEN_DOCUMENT'));
 
-  const hfBefore = (await hfStats()).count;
+  const hfBeforeStats = await hfStats();
+  const hfBefore = hfBeforeStats.count;
   await page.locator('.gt-panel .gt-cta').click();
   await page.waitForFunction(
     () => /\d+\/20/.test(document.querySelector('.gt-float-text')?.textContent ?? ''),
     undefined,
     { timeout: 120000 },
   );
-  const hfAfter = (await hfStats()).count;
-  console.log(`  冷启动新增模型源请求: ${hfAfter - hfBefore}（首轮累计 ${hfBefore}）`);
+  const hfAfterStats = await hfStats();
+  const hfAfter = hfAfterStats.count;
+  const extraHits = (hfAfterStats.hits ?? []).slice(hfBefore);
+  console.log(
+    `  冷启动新增模型源请求: ${hfAfter - hfBefore}（首轮累计 ${hfBefore}）` +
+      (extraHits.length ? `  新增: ${extraHits.join(', ')}` : ''),
+  );
   check('重建 offscreen 后 Cache API 命中', hfAfter === hfBefore, `${hfAfter - hfBefore} 个请求`);
 
   const stopLabel = (await page.locator('.gt-cta > span').first().innerText()).trim();

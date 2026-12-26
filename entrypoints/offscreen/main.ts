@@ -3,6 +3,7 @@ import {
   bench,
   benchParallel,
   deviceInfo,
+  disposeEngine,
   isReady,
   load,
   MODEL_ID,
@@ -12,16 +13,87 @@ import {
 } from '../../src/engine/runtime';
 import { type EngineEvent, isEngineRequest } from '../../src/shared/protocol';
 
+const IDLE_DISPOSE_MS = 10 * 60 * 1000;
+
 let state: 'cold' | 'loading' | 'ready' | 'error' = 'cold';
 let lastError: string | null = null;
-/** 由 SW 转发的目标标签页；offscreen 只拿得到 runtime API，触达不到 content script。 */
-let relayTabId: number | null = null;
+/** 所有已注册接收引擎状态广播的标签页；避免多标签互相覆盖。 */
+const subscriberTabs = new Set<number>();
 
-function broadcast(msg: EngineEvent, tabId: number | null = relayTabId): void {
+/** 串行化 GPU 推理队列：避免多标签或快速停止/继续并发读写同一份 prefix KV cache。 */
+let inferenceTail: Promise<unknown> = Promise.resolve();
+let inFlightInference = 0;
+let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** 按 taskKey 追踪可中断的推理任务，支持按 reqId 或 tabId 批量取消。 */
+const activeControllers = new Map<
+  string,
+  { controller: AbortController; reqId: string; tabId: number | null }
+>();
+
+function clearIdleTimer(): void {
+  if (idleTimer != null) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+}
+
+function touchIdleTimer(): void {
+  clearIdleTimer();
+  if (inFlightInference > 0 || !isReady()) return;
+  idleTimer = setTimeout(() => {
+    if (inFlightInference > 0) return;
+    void disposeEngine().then(() => {
+      state = 'cold';
+      ensurePromise = null;
+      fileProgress.clear();
+    });
+  }, IDLE_DISPOSE_MS);
+}
+
+function enqueueInference<T>(fn: () => Promise<T>): Promise<T> {
+  clearIdleTimer();
+  inFlightInference += 1;
+  const task = inferenceTail.then(fn, fn);
+  inferenceTail = task.then(
+    () => undefined,
+    () => undefined,
+  );
+  return task.finally(() => {
+    inFlightInference -= 1;
+    touchIdleTimer();
+  });
+}
+
+function abortByReqId(reqId?: string): void {
+  for (const entry of activeControllers.values()) {
+    if (!reqId || entry.reqId === reqId) entry.controller.abort();
+  }
+}
+
+function abortByTabId(tabId: number): void {
+  subscriberTabs.delete(tabId);
+  for (const entry of activeControllers.values()) {
+    if (entry.tabId === tabId) entry.controller.abort();
+  }
+}
+
+function broadcast(msg: EngineEvent, tabId?: number | null): void {
   try {
     if (tabId != null) {
       void browser.runtime
         .sendMessage({ to: 'bg', type: 'engine:relay', tabId, event: msg })
+        .catch(() => {});
+      return;
+    }
+    if (subscriberTabs.size > 0) {
+      const tabIds = [...subscriberTabs];
+      void browser.runtime
+        .sendMessage({ to: 'bg', type: 'engine:relay', tabIds, event: msg })
+        .then((res: any) => {
+          const dead: number[] = res?.data?.deadTabs ?? [];
+          for (const id of dead) subscriberTabs.delete(id);
+        })
         .catch(() => {});
     } else {
       void browser.runtime.sendMessage(msg).catch(() => {});
@@ -52,6 +124,7 @@ function ensureLoaded(): Promise<{ cached: boolean; ms: number }> {
   if (isReady()) return Promise.resolve({ cached: true, ms: 0 });
   if (ensurePromise) return ensurePromise;
 
+  clearIdleTimer();
   state = 'loading';
   broadcast({ from: 'engine', type: 'status', state: 'loading', model: MODEL_ID, file: null });
 
@@ -73,6 +146,7 @@ function ensureLoaded(): Promise<{ cached: boolean; ms: number }> {
     .then((r) => {
       state = 'ready';
       lastError = null;
+      touchIdleTimer();
       broadcast({
         from: 'engine',
         type: 'status',
@@ -104,6 +178,7 @@ function ensureLoaded(): Promise<{ cached: boolean; ms: number }> {
 browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!isEngineRequest(msg)) return;
   const senderTabId = sender.tab?.id ?? null;
+  if (senderTabId != null) subscriberTabs.add(senderTabId);
 
   // Chrome 的 onMessage 不支持 return Promise；异步回复必须 sendResponse + return true。
   (async () => {
@@ -122,8 +197,22 @@ browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         case 'config':
           setModelHost(msg.modelHost);
-          if (msg.relayTabId != null) relayTabId = msg.relayTabId;
-          sendResponse({ ok: true, modelHost: msg.modelHost ?? null, relayTabId });
+          if (msg.relayTabId != null) subscriberTabs.add(msg.relayTabId);
+          sendResponse({
+            ok: true,
+            modelHost: msg.modelHost ?? null,
+            relayTabId: msg.relayTabId ?? null,
+          });
+          return;
+
+        case 'abort':
+          abortByReqId(msg.reqId);
+          sendResponse({ ok: true });
+          return;
+
+        case 'tab-closed':
+          abortByTabId(msg.tabId);
+          sendResponse({ ok: true });
           return;
 
         case 'ensure': {
@@ -135,38 +224,65 @@ browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         case 'warmup': {
           const { target, usePrefix } = msg;
           await ensureLoaded();
-          const r = await warmup({ target, usePrefix });
+          const r = await enqueueInference(() => warmup({ target, usePrefix }));
           sendResponse({ ok: true, ...r });
           return;
         }
 
         case 'translate': {
           const { reqId, seq, text, target, usePrefix } = msg;
-          await ensureLoaded();
-          const r = await translate({
-            text,
-            target,
-            usePrefix,
-            onDelta: (delta) =>
-              broadcast({ from: 'engine', type: 'chunk', reqId, seq, delta }, senderTabId),
-          });
-          sendResponse({
-            ok: true,
-            text: r.text,
-            chunks: r.chunks,
-            ms: r.ms,
-            stats: r.stats,
-            prefix: r.prefix,
-            deltaCount: r.deltaCount,
-            firstDeltaMs: r.firstDeltaMs,
-          });
+          const controller = new AbortController();
+          const key = `${reqId}:${seq}`;
+          activeControllers.set(key, { controller, reqId, tabId: senderTabId });
+          try {
+            await ensureLoaded();
+            if (controller.signal.aborted) {
+              sendResponse({
+                ok: true,
+                aborted: true,
+                text: '',
+                chunks: 0,
+                ms: 0,
+                stats: null,
+                prefix: false,
+                deltaCount: 0,
+                firstDeltaMs: null,
+              });
+              return;
+            }
+            const r = await enqueueInference(() =>
+              translate({
+                text,
+                target,
+                usePrefix,
+                signal: controller.signal,
+                onDelta: (delta) =>
+                  broadcast({ from: 'engine', type: 'chunk', reqId, seq, delta }, senderTabId),
+              }),
+            );
+            sendResponse({
+              ok: true,
+              aborted: controller.signal.aborted,
+              text: r.text,
+              chunks: r.chunks,
+              ms: r.ms,
+              stats: r.stats,
+              prefix: r.prefix,
+              deltaCount: r.deltaCount,
+              firstDeltaMs: r.firstDeltaMs,
+            });
+          } finally {
+            activeControllers.delete(key);
+          }
           return;
         }
 
         case 'bench': {
           const { text, target, maxNewTokens, repeats, variants } = msg;
           await ensureLoaded();
-          const runs = await bench({ text, target, maxNewTokens, repeats, variants });
+          const runs = await enqueueInference(() =>
+            bench({ text, target, maxNewTokens, repeats, variants }),
+          );
           sendResponse({ ok: true, runs });
           return;
         }
@@ -174,14 +290,16 @@ browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         case 'bench-parallel': {
           const { text, target, maxNewTokens, repeats, parallel, options } = msg;
           await ensureLoaded();
-          const runs = await benchParallel({
-            text,
-            target,
-            maxNewTokens,
-            repeats,
-            parallel,
-            options,
-          });
+          const runs = await enqueueInference(() =>
+            benchParallel({
+              text,
+              target,
+              maxNewTokens,
+              repeats,
+              parallel,
+              options,
+            }),
+          );
           sendResponse({ ok: true, runs });
           return;
         }

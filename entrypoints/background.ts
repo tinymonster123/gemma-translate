@@ -33,6 +33,10 @@ export default defineBackground(() => {
     return true;
   });
 
+  browser.tabs.onRemoved.addListener((tabId) => {
+    void browser.runtime.sendMessage({ to: 'engine', type: 'tab-closed', tabId }).catch(() => {});
+  });
+
   // 测试缝：Playwright 点不到工具栏图标，但可以走同一条 toggle 路径。
   (self as any).__GT_TOGGLE_PANEL = togglePanel;
 });
@@ -42,10 +46,19 @@ async function handle(msg: BgRequest, sender: { tab?: { id?: number } }): Promis
     switch (msg.type) {
       case 'engine:ensure':
         return await ensureOffscreen(sender.tab?.id ?? null);
-      case 'engine:relay':
+      case 'engine:relay': {
         // offscreen 只拿得到 runtime API；content script 必须由 SW 用 tabs.sendMessage 触达。
-        await browser.tabs.sendMessage(msg.tabId, msg.event);
-        return ok(null);
+        const targets = msg.tabIds?.length ? msg.tabIds : msg.tabId != null ? [msg.tabId] : [];
+        const deadTabs: number[] = [];
+        await Promise.all(
+          targets.map((id) =>
+            browser.tabs.sendMessage(id, msg.event).catch(() => {
+              deadTabs.push(id);
+            }),
+          ),
+        );
+        return ok({ deadTabs });
+      }
       default:
         return err('未知消息');
     }

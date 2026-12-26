@@ -1,5 +1,11 @@
-import { pipeline, TextStreamer } from '@huggingface/transformers';
+import {
+  InterruptableStoppingCriteria,
+  pipeline,
+  StoppingCriteriaList,
+  TextStreamer,
+} from '@huggingface/transformers';
 import type { BenchRun } from '../shared/protocol';
+import { ReusableCache } from './cache';
 import { configure, DEVICE, DTYPE, MODEL_ID } from './source';
 import {
   appendChunk,
@@ -31,6 +37,8 @@ export interface TranslateArgs {
   onDelta?: (delta: string) => void;
   /** 实验开关：复用 system prompt 的 KV 前缀 */
   usePrefix?: boolean;
+  /** 可选中断信号：通过 InterruptableStoppingCriteria 在下一 token 立即停机 */
+  signal?: AbortSignal;
 }
 
 export interface TranslateResult {
@@ -71,26 +79,6 @@ export function deviceInfo(): Record<string, unknown> {
   };
 }
 
-/**
- * 可复用的 KV cache。和 DynamicCache 的区别：update 不 dispose 旧张量。
- *
- * generate() 会把新生成的 token 写回 cache；如果沿用 DynamicCache，
- * 它会释放上一轮的 prefix 张量，下一段就无 cache 可复用。这里保留
- * prefix 张量，每段开始前把生成产生的条目清掉并恢复 prefix 快照。
- */
-class ReusableCache {
-  get_seq_length(): number {
-    for (const name of Object.keys(this)) {
-      if (name.startsWith('past_key_values.')) return (this as any)[name].dims.at(-2);
-    }
-    return 0;
-  }
-
-  update(entries: Record<string, any>): void {
-    Object.assign(this, entries);
-  }
-}
-
 interface PrefixState {
   cache: ReusableCache;
   prefix: Record<string, any>;
@@ -98,6 +86,19 @@ interface PrefixState {
 }
 
 const prefixCaches = new Map<string, Promise<PrefixState | null>>();
+
+export async function disposeEngine(): Promise<void> {
+  const pending = [...prefixCaches.values()];
+  prefixCaches.clear();
+  for (const p of pending) {
+    const state = await p.catch(() => null);
+    state?.cache.dispose();
+  }
+  const current = generator;
+  generator = null;
+  loadingPromise = null;
+  await current?.dispose?.().catch(() => {});
+}
 
 export function load(onProgress?: (p: Progress) => void): Promise<LoadResult> {
   if (generator) return Promise.resolve({ cached: true, ms: 0 });
@@ -212,7 +213,10 @@ async function getPrefixState(target: string): Promise<PrefixState | null> {
       }
 
       const prefix: Record<string, any> = {};
-      for (const name of Object.keys(cache)) prefix[name] = (cache as any)[name];
+      for (const name of Object.keys(cache)) {
+        if (name.startsWith('past_key_values.')) prefix[name] = (cache as any)[name];
+      }
+      cache.protect(prefix);
       const prefixIds = encoded.input_ids.tolist()[0].map((x: bigint) => Number(x));
 
       if (!prefixIds.length || !Object.keys(prefix).length) return null;
@@ -227,16 +231,9 @@ async function getPrefixState(target: string): Promise<PrefixState | null> {
   return p;
 }
 
-/** 丢掉上一段生成写进 cache 的条目，恢复到 system prompt 前缀。 */
+/** 丢掉上一段生成写进 cache 的所有非前缀 GPU 张量，恢复到 system prompt 前缀。 */
 function resetPrefixCache(state: PrefixState): void {
-  for (const key of Object.keys(state.cache)) {
-    if (!(key in state.prefix)) {
-      const value = (state.cache as any)[key];
-      if (value?.location === 'gpu-buffer') value.dispose?.();
-      delete (state.cache as any)[key];
-    }
-  }
-  Object.assign(state.cache, state.prefix);
+  state.cache.resetTo(state.prefix);
 }
 
 /**
@@ -413,6 +410,7 @@ export async function translate({
   target,
   onDelta,
   usePrefix,
+  signal,
 }: TranslateArgs): Promise<TranslateResult> {
   if (!generator) await load();
 
@@ -425,84 +423,106 @@ export async function translate({
   let deltaCount = 0;
   let firstDeltaMs: number | null = null;
 
-  for (let i = 0; i < chunks.length; i++) {
-    const chunk = chunks[i]!;
-    const chunkStart = performance.now();
-    let piece = '';
-    let tokens = 0;
-    let firstTokenMs: number | null = null;
-    const streamer = new TextStreamer(generator.tokenizer, {
-      skip_prompt: true,
-      skip_special_tokens: true,
-      token_callback_function: (generated: bigint[]) => {
-        tokens += generated.length;
-        if (firstTokenMs == null) {
-          firstTokenMs = Math.round(performance.now() - chunkStart);
-        }
-      },
-      callback_function: (s: string) => {
-        deltaCount += 1;
-        if (firstDeltaMs == null) firstDeltaMs = Math.round(performance.now() - t0);
-        piece += s;
-        onDelta?.(s);
-      },
-    });
+  const stopper = new InterruptableStoppingCriteria();
+  const stoppingCriteria = new StoppingCriteriaList();
+  stoppingCriteria.push(stopper);
+  const onAbort = () => stopper.interrupt();
+  if (signal?.aborted) stopper.interrupt();
+  signal?.addEventListener('abort', onAbort, { once: true });
 
-    const messages = buildMessages(chunk, target);
-    const generation = {
-      max_new_tokens: maxNewTokens(chunk.length),
-      do_sample: false, // 贪婪 → 同一输入同一输出
+  try {
+    for (let i = 0; i < chunks.length; i++) {
+      if (signal?.aborted) break;
+      const chunk = chunks[i]!;
+      const chunkStart = performance.now();
+      let piece = '';
+      let tokens = 0;
+      let firstTokenMs: number | null = null;
+      let chunkStartedStreaming = false;
+      const streamer = new TextStreamer(generator.tokenizer, {
+        skip_prompt: true,
+        skip_special_tokens: true,
+        token_callback_function: (generated: bigint[]) => {
+          tokens += generated.length;
+          if (firstTokenMs == null) {
+            firstTokenMs = Math.round(performance.now() - chunkStart);
+          }
+        },
+        callback_function: (s: string) => {
+          if (signal?.aborted) return;
+          deltaCount += 1;
+          if (firstDeltaMs == null) firstDeltaMs = Math.round(performance.now() - t0);
+          if (!chunkStartedStreaming && out && s) {
+            chunkStartedStreaming = true;
+            const joined = appendChunk(out, s.trimStart());
+            if (joined.length > out.length + s.trimStart().length) {
+              onDelta?.(' ');
+            }
+          }
+          piece += s;
+          onDelta?.(s);
+        },
+      });
 
-      // 治小模型的复读机；贪婪解码下同样生效。
-      repetition_penalty: 1.15,
-      no_repeat_ngram_size: 6,
-      streamer,
-    };
+      const messages = buildMessages(chunk, target);
+      const generation = {
+        max_new_tokens: maxNewTokens(chunk.length),
+        do_sample: false, // 贪婪 → 同一输入同一输出
 
-    let usedPrefix = false;
-    if (prefixState) {
-      try {
-        const tokenizer = generator.tokenizer;
-        const prompt = tokenizer.apply_chat_template(messages, {
-          tokenize: false,
-          add_generation_prompt: true,
-        });
-        const encoded = tokenizer(prompt, { add_special_tokens: false });
-        const ids: number[] = encoded.input_ids.tolist()[0].map((x: bigint) => Number(x));
-        const prefixMatches = prefixState.prefixIds.every((value, index) => ids[index] === value);
+        // 治小模型的复读机；贪婪解码下同样生效。
+        repetition_penalty: 1.15,
+        no_repeat_ngram_size: 6,
+        stopping_criteria: stoppingCriteria,
+        streamer,
+      };
 
-        if (prefixMatches) {
-          resetPrefixCache(prefixState);
-          await generator.model.generate({
-            input_ids: encoded.input_ids,
-            attention_mask: encoded.attention_mask,
-            past_key_values: prefixState.cache,
-            ...generation,
+      let usedPrefix = false;
+      if (prefixState) {
+        try {
+          const tokenizer = generator.tokenizer;
+          const prompt = tokenizer.apply_chat_template(messages, {
+            tokenize: false,
+            add_generation_prompt: true,
           });
-          usedPrefix = true;
-          usedPrefixAny = true;
+          const encoded = tokenizer(prompt, { add_special_tokens: false });
+          const ids: number[] = encoded.input_ids.tolist()[0].map((x: bigint) => Number(x));
+          const prefixMatches = prefixState.prefixIds.every((value, index) => ids[index] === value);
+
+          if (prefixMatches) {
+            resetPrefixCache(prefixState);
+            await generator.model.generate({
+              input_ids: encoded.input_ids,
+              attention_mask: encoded.attention_mask,
+              past_key_values: prefixState.cache,
+              ...generation,
+            });
+            resetPrefixCache(prefixState);
+            usedPrefix = true;
+            usedPrefixAny = true;
+          }
+        } catch (e) {
+          console.warn('[gemma-translate] prefix 推理失败，回退逐段:', e);
+          resetPrefixCache(prefixState);
         }
-      } catch (e) {
-        console.warn('[gemma-translate] prefix 推理失败，回退逐段:', e);
-        resetPrefixCache(prefixState);
+      }
+
+      if (!usedPrefix) {
+        await generator(messages, generation);
+      }
+
+      timings.push({
+        ms: Math.round(performance.now() - chunkStart),
+        tokens,
+        firstTokenMs,
+      });
+
+      const cleaned = piece.trim();
+      if (cleaned) {
+        out = appendChunk(out, cleaned);
       }
     }
-
-    if (!usedPrefix) {
-      await generator(messages, generation);
-    }
-
-    timings.push({
-      ms: Math.round(performance.now() - chunkStart),
-      tokens,
-      firstTokenMs,
-    });
-
-    const cleaned = piece.trim();
-    if (cleaned) {
-      if (i > 0) onDelta?.(' ');
-      out = appendChunk(out, cleaned);
-    }
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
   }
 
   return {
