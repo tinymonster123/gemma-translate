@@ -12,6 +12,7 @@ import { getSettings, isModelCached, markModelCached } from '../shared/settings'
 import { type Block, collectBlocks, shouldInsertInside, themeOf } from './blocks';
 import { FloatView } from './float';
 import { pickNextBatch } from './scheduler';
+import { type TranslationCache, translationCache } from './translation-cache';
 
 export interface SessionDeps {
   doc: Document;
@@ -21,16 +22,22 @@ export interface SessionDeps {
   sendEngine: (msg: EngineRequest) => Promise<any>;
   /** 浮标点击：打开悬浮面板（面板和会话在同一个上下文） */
   onFloatClick: () => void;
+  /** 可选覆盖段级译文缓存（默认使用 IndexedDB + 内存降级单例） */
+  cache?: TranslationCache;
 }
 
 const IDLE: SessionState = { phase: 'idle', done: 0, total: 0 };
 
 export class PageTranslationSession {
   private state: SessionState = { ...IDLE };
-  private pending = new Map<number, { el: HTMLElement; buf: string; done?: boolean }>();
+  private pending = new Map<
+    number,
+    { el: HTMLElement; buf: string; text: string; done?: boolean }
+  >();
   private seq = 0;
   private doneCount = 0;
   private totalCount = 0;
+  private useTranslationCache = true;
   private cancelled = false;
   private reqId = `gt-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
   private target: TargetLanguage | null = null;
@@ -154,6 +161,61 @@ export class PageTranslationSession {
     });
     this.float?.set('准备引擎…', true);
 
+    // 先探测页面段落并查询段级缓存：若整页全部命中缓存，无需唤醒 offscreen/GPU。
+    const blocks = collectBlocks(this.deps.doc, baseLangCode(target.code));
+    this.doneCount = 0;
+    this.totalCount = blocks.length;
+
+    if (!blocks.length) {
+      this.setState({ phase: 'done', done: 0, total: 0, target, message: '没有可翻的段落' });
+      this.float?.set('没有可翻的段落');
+      return this.getState();
+    }
+
+    const settings = await getSettings().catch(() => null);
+    const usePrefix = settings?.prefixCache !== false;
+    const useBatch = settings?.batchMode !== false;
+    const useCache = settings?.translationCache !== false;
+    this.useTranslationCache = useCache;
+    const cache = this.deps.cache ?? translationCache;
+
+    const uncachedBlocks: Block[] = [];
+    if (useCache) {
+      const hits = await cache
+        .getMany(
+          target.code,
+          blocks.map((b) => b.text),
+        )
+        .catch(() => new Map<string, string>());
+      for (const block of blocks) {
+        const cached = hits.get(block.text);
+        if (cached) {
+          const holder = this.mountHolder(block);
+          holder.textContent = cached;
+          holder.title = '缓存命中 · 0ms';
+          holder.dataset.gtCached = '1';
+          holder.dataset.gtState = 'done';
+          this.doneCount += 1;
+        } else {
+          uncachedBlocks.push(block);
+        }
+      }
+    } else {
+      uncachedBlocks.push(...blocks);
+    }
+
+    if (!uncachedBlocks.length) {
+      this.setState({
+        phase: 'done',
+        done: blocks.length,
+        total: blocks.length,
+        target,
+        enginePercent: null,
+      });
+      this.float?.set('已翻译 · 点此还原');
+      return this.getState();
+    }
+
     // 面板打开时可能已经在后台预热；等它结束，避免 warmup 和第一段推理并发。
     if (this.preloadInFlight) await this.preloadInFlight;
     if (this.cancelled) return this.stop();
@@ -173,37 +235,24 @@ export class PageTranslationSession {
     void markModelCached().catch(() => {});
     if (this.cancelled) return this.stop();
 
-    // 3) 视口优先 + 张量级 batch=N 翻译；batchMode 关闭时退回逐段串行。
-    const blocks = collectBlocks(this.deps.doc, baseLangCode(target.code));
-    this.doneCount = 0;
-    this.totalCount = blocks.length;
+    // 3) 视口优先 + 张量级 batch=N 翻译未命中缓存的段落；batchMode 关闭时退回逐段串行。
     this.setState({
       phase: 'translating',
-      done: 0,
+      done: this.doneCount,
       total: blocks.length,
       target,
       enginePercent: null,
     });
-    this.float?.set(blocks.length ? `0/${blocks.length}` : '没有可翻的段落', true);
-
-    if (!blocks.length) {
-      this.setState({ phase: 'done', done: 0, total: 0, target, message: '没有可翻的段落' });
-      this.float?.set('没有可翻的段落');
-      return this.getState();
-    }
-
-    const settings = await getSettings().catch(() => null);
-    const usePrefix = settings?.prefixCache !== false;
-    const useBatch = settings?.batchMode !== false;
+    this.float?.set(`${this.doneCount}/${blocks.length}`, true);
 
     if (!useBatch) {
-      for (let i = 0; i < blocks.length; i++) {
+      for (let i = 0; i < uncachedBlocks.length; i++) {
         if (this.cancelled) return this.stop();
-        const ok = await this.translateSingleBlock(blocks[i]!, target, usePrefix);
+        const ok = await this.translateSingleBlock(uncachedBlocks[i]!, target, usePrefix);
         if (!ok) return this.stop();
       }
     } else {
-      const queue = blocks.map((block, id) => ({ id, block, text: block.text }));
+      const queue = uncachedBlocks.map((block, id) => ({ id, block, text: block.text }));
       const visibleIds = new Set<number>();
       const win = this.deps.doc.defaultView;
       const viewH = win?.innerHeight ?? 900;
@@ -276,7 +325,7 @@ export class PageTranslationSession {
   ): Promise<boolean> {
     const holder = this.mountHolder(block);
     const seq = ++this.seq;
-    this.pending.set(seq, { el: holder, buf: '' });
+    this.pending.set(seq, { el: holder, buf: '', text: block.text });
     this.float?.set(`${this.doneCount}/${this.totalCount}`, true);
 
     let result: any;
@@ -305,6 +354,11 @@ export class PageTranslationSession {
       if (result.stats) holder.dataset.gtStats = JSON.stringify(result.stats);
       holder.dataset.gtPrefix = result.prefix ? '1' : '0';
       holder.dataset.gtState = 'done';
+      if (this.useTranslationCache && result.text) {
+        void (this.deps.cache ?? translationCache)
+          .set(target.code, block.text, result.text)
+          .catch(() => {});
+      }
     } else {
       holder.textContent = `（翻译失败：${result?.error ?? '未知错误'}）`;
       holder.dataset.gtState = 'error';
@@ -324,7 +378,7 @@ export class PageTranslationSession {
     const slots = blocks.map((block) => {
       const holder = this.mountHolder(block);
       const seq = ++this.seq;
-      const entry = { el: holder, buf: '', done: false };
+      const entry = { el: holder, buf: '', text: block.text, done: false };
       this.pending.set(seq, entry);
       return { block, holder, seq, entry };
     });
@@ -364,6 +418,11 @@ export class PageTranslationSession {
         if (slotRes.stats) slot.holder.dataset.gtStats = JSON.stringify(slotRes.stats);
         slot.holder.dataset.gtPrefix = slotRes.prefix ? '1' : '0';
         slot.holder.dataset.gtState = 'done';
+        if (this.useTranslationCache && slotRes.text) {
+          void (this.deps.cache ?? translationCache)
+            .set(target.code, slot.block.text, slotRes.text)
+            .catch(() => {});
+        }
       } else {
         slot.holder.textContent = `（翻译失败：${result?.error ?? '未知错误'}）`;
         slot.holder.dataset.gtState = 'error';
@@ -436,8 +495,13 @@ export class PageTranslationSession {
       pending.el.textContent = msg.text;
       pending.el.title = `${msg.chunks} 块 · ${msg.ms}ms`;
       pending.el.dataset.gtStats = JSON.stringify(msg.stats);
-      pending.el.dataset.gtPrefix = '0';
+      pending.el.dataset.gtPrefix = msg.prefix ? '1' : '0';
       pending.el.dataset.gtState = 'done';
+      if (this.useTranslationCache && this.target && msg.text) {
+        void (this.deps.cache ?? translationCache)
+          .set(this.target.code, pending.text, msg.text)
+          .catch(() => {});
+      }
       this.doneCount += 1;
       this.setState({ ...this.state, done: this.doneCount, total: this.totalCount });
       this.float?.set(`${this.doneCount}/${this.totalCount}`, true);

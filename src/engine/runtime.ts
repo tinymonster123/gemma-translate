@@ -5,7 +5,7 @@ import {
   TextStreamer,
 } from '@huggingface/transformers';
 import type { BenchRun } from '../shared/protocol';
-import { alignBatchTokenIds, BatchTextStreamer, StickyBatchEosCriteria } from './batch';
+import { alignBatchTokenIds, BatchTextStreamer, generateBatchedWithCompaction } from './batch';
 import { ReusableCache } from './cache';
 import { configure, DEVICE, DTYPE, MODEL_ID } from './source';
 import {
@@ -48,6 +48,7 @@ export interface TranslateBatchArgs {
     text: string;
     chunks: number;
     ms: number;
+    prefix?: boolean;
     stats: TimingSummary;
   }) => void;
 }
@@ -98,6 +99,7 @@ export async function translateBatch({
         text: r.text,
         chunks: r.chunks,
         ms: r.ms,
+        prefix: r.prefix,
         stats: r.stats,
       });
     }
@@ -134,25 +136,14 @@ export async function translateBatch({
     const turnEndIds = tokenizer.encode('<turn|>', { add_special_tokens: false }) as number[];
     const fillTokenId = newlineIds[0] ?? 107;
     const insertAfterTokenId = turnEndIds[0] ?? 106;
-    const { input_ids, attention_mask, promptLength } = alignBatchTokenIds(sequences, {
+    const { input_ids, attention_mask } = alignBatchTokenIds(sequences, {
       insertAfterTokenId,
       fillTokenId,
     });
 
     const slotMaxTokens = singleItems.map(({ chunk }) => maxNewTokens(chunk.length));
-    const batchMaxNewTokens = Math.max(...slotMaxTokens);
     const eosIds = resolveEosTokenIds();
     const t0 = performance.now();
-
-    const stopper = new InterruptableStoppingCriteria();
-    const stoppingCriteria = new StoppingCriteriaList();
-    stoppingCriteria.push(stopper);
-    stoppingCriteria.push(
-      new StickyBatchEosCriteria(singleItems.length, eosIds, promptLength, slotMaxTokens),
-    );
-    const onAbort = () => stopper.interrupt();
-    if (signal?.aborted) stopper.interrupt();
-    signal?.addEventListener('abort', onAbort, { once: true });
 
     const streamer = new BatchTextStreamer(tokenizer, {
       batchSize: singleItems.length,
@@ -175,25 +166,27 @@ export async function translateBatch({
           text: info.text,
           chunks: 1,
           ms: info.ms,
+          prefix: usedPrefix,
           stats,
         });
       },
     });
 
-    try {
-      await generator.model.generate({
-        input_ids,
-        attention_mask,
-        max_new_tokens: batchMaxNewTokens,
-        do_sample: false,
-        repetition_penalty: 1.15,
-        no_repeat_ngram_size: 6,
-        stopping_criteria: stoppingCriteria,
-        streamer,
-      });
-    } finally {
-      signal?.removeEventListener('abort', onAbort);
-    }
+    // 注：ORT WebGPU 的 GroupQueryAttention 硬性限制
+    // "batch_size must be 1 when sequence_length > 1 and past context is given"，
+    // 因此 batch > 1 不能在 prefill 阶段复用 system prompt KV 前缀，仅启用跨悬崖尾段缩批。
+    const usedPrefix = false;
+    await generateBatchedWithCompaction({
+      model: generator.model,
+      input_ids,
+      attention_mask,
+      eosTokenIds: eosIds,
+      slotMaxNewTokens: slotMaxTokens,
+      repetitionPenalty: 1.15,
+      noRepeatNgramSize: 6,
+      streamer,
+      signal,
+    });
 
     const sums = streamer.summaries();
     for (let slot = 0; slot < singleItems.length; slot++) {
@@ -209,7 +202,7 @@ export async function translateBatch({
         chunks: 1,
         ms: sum.ms,
         stats,
-        prefix: false,
+        prefix: usedPrefix,
         deltaCount: sum.deltaCount,
         firstDeltaMs: sum.firstDeltaMs,
       });
@@ -244,6 +237,7 @@ export async function translateBatch({
         text: r.text,
         chunks: r.chunks,
         ms: r.ms,
+        prefix: r.prefix,
         stats: r.stats,
       });
     }

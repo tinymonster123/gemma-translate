@@ -67,4 +67,49 @@ describe('pickNextBatch', () => {
     const picked = pickNextBatch(items, new Set([0, 1]));
     expect(picked?.items.map((x) => x.id)).toEqual([0]);
   });
+
+  it('视口外 WideTile 允许适度长度差异（<=2.6）但仍拒绝极端悬殊与 N=4..6 死亡区', () => {
+    const moderate = [
+      { id: 0, text: 'a'.repeat(100), singleChunk: true },
+      ...Array.from({ length: 7 }, (_, i) => ({
+        id: i + 1,
+        text: 'b'.repeat(240), // ratio = 2.4 <= 2.6
+        singleChunk: true,
+      })),
+      { id: 8, text: 'c'.repeat(300), singleChunk: true }, // ratio = 3.0 > 2.6
+    ];
+    const picked = pickNextBatch(moderate, new Set());
+    expect(picked?.mode).toBe('offscreen');
+    expect(picked?.items.length).toBe(8);
+    expect(picked?.items.some((x) => x.id === 8)).toBe(false);
+
+    // 仅 5 段相似文本时严格避开 N=4..6 死亡区，取 <=3
+    const five = Array.from({ length: 5 }, (_, i) => ({
+      id: i,
+      text: 'x'.repeat(180),
+      singleChunk: true,
+    }));
+    const pickedFive = pickNextBatch(five, new Set());
+    expect(pickedFive?.items.length).toBeLessThanOrEqual(3);
+  });
+});
+
+describe('estimateBatchMs (tail compaction)', () => {
+  it('拖尾单段压缩后按 SERIAL_STEP_MS 收尾，远低于未压缩的 WideTile 步耗时', () => {
+    // 7 段 120 字（30 tok）+ 1 段 280 字（70 tok）：
+    // 30 步后 8→1 压缩，剩余 40 步按 26ms/step 而非 ~106ms/step。
+    const base = Array(7).fill(120);
+    const withShort8 = [...base, 120];
+    const withStraggler = [...base, 280];
+    const extraMs = estimateBatchMs(withStraggler) - estimateBatchMs(withShort8);
+    // 额外 prefill（40*1.85*8 = 592ms）+ 12ms 压缩 + 40*26ms（1040ms）≈ 1644ms，
+    // 若未压缩仅 decode 拖尾就要 40*105.8 = 4232ms！
+    expect(extraMs).toBeLessThan(2000);
+    expect(estimateBatchMs(withStraggler)).toBeLessThan(estimateSerialMs(withStraggler));
+  });
+
+  it('中等正文 3 段合批依然盈利', () => {
+    const lengths = [160, 160, 160];
+    expect(estimateBatchMs(lengths)).toBeLessThan(estimateSerialMs(lengths));
+  });
 });

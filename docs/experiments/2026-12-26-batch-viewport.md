@@ -73,6 +73,32 @@
 
 ---
 
+## 第二阶段进阶：跌破悬崖自动缩批 + 段级 IndexedDB 译文缓存
+
+### 1. 实测负面结果：Batch 级 `prefixCache` 被 ORT `GroupQueryAttention` 硬性拒绝
+
+尝试将 system prompt KV 前缀平铺为 `[B, 1, P, D]` 复用到 `batch > 1` 的 prefill 阶段，真机 WebGPU 立即触发 ORT 底层错误：
+
+> `GroupQueryAttention node '/model/layers.0/attn/GroupQueryAttention': batch_size must be 1 when sequence_length > 1 and past context is given.`
+
+结论：当前 ORT WebGPU 的 `GroupQueryAttention` 仅支持 `batch=1` 复用 past 进行多 token prefill；`batch > 1` 必须从空 past 起步，仅在 `sequence_length === 1` 的 decode 阶段支持非空 past。
+
+### 2. 跌破悬崖自动缩批（Drop-Below-Cliff Tail Compaction）
+
+在 [batch.ts](file:///Users/fenghanli/Projects/gemma-translate/src/engine/batch.ts) 实现薄解码循环 `generateBatchedWithCompaction`：
+- 批内活跃槽位一旦跨过 WebGPU 耗时悬崖（`>=4 → <=3` 从 108ms 跌回 26–52ms/step，或 `>=2 → 1` 从 38–52ms 跌回 26ms/step），立即回读存活行 KV、裁剪为小 batch 并释放全部旧 GPU buffer；
+- 同步接入 [translation-cache.ts](file:///Users/fenghanli/Projects/gemma-translate/src/page/translation-cache.ts)（IndexedDB + 内存降级 LRU 缓存，按模型版本 + 目标语言 + 原文隔离），重翻/重复导航栏 0ms 命中不唤醒 GPU。
+
+### 3. 进阶后实测 A/B（Apple M4，2 轮奇偶交替，关闭段级缓存测纯 GPU）
+
+| 负载 | 逐段 + 前缀复用 | 批处理（无缩批） | **批处理 + 跌破悬崖缩批** | 相对逐段加速 |
+|---|---:|---:|---:|---:|
+| 20 段短/混合页（`index.html`） | 10,654–10,707 ms | 10,173–10,214 ms (1.03×) | **9,382–9,776 ms** | **1.10–1.14×**（p95 3.37s → 2.87s） |
+| 16 段长文章页（`article.html`） | 25,769–26,422 ms | 17,798–17,958 ms (1.38×) | **17,086–17,254 ms** | **1.53×**（节省 ~9s / 35%） |
+| 20 段二次重翻（开启段级缓存） | 10,654 ms | — | **43 ms**（20/20 命中，0 GPU） | **~248×** |
+
+---
+
 ## 复现
 
 ```bash

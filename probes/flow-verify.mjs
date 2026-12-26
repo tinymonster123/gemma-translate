@@ -260,7 +260,7 @@ try {
     return [...document.querySelectorAll('.gt-block[data-gt]')].map((el) => ({
       state: el.dataset.gtState,
       theme: el.classList.contains('gt-dark') ? 'dark' : 'light',
-      text: el.textContent.slice(0, 90),
+      text: el.dataset.gtState === 'error' ? el.textContent : el.textContent.slice(0, 90),
       meta: el.title,
       tag: el.parentElement?.tagName,
       src: (() => {
@@ -368,8 +368,27 @@ try {
   console.log(JSON.stringify(after));
   check('还原清掉译文', after.blocks === 0, `剩 ${after.blocks} 块`);
 
+  // ── 8a. 段级译文缓存（IndexedDB）秒出校验 ──
+  line('=== 8a. 还原后重翻：验证段级译文缓存 0ms 命中 ===');
+  const tCache0 = Date.now();
+  await page.locator('.gt-panel .gt-cta').click();
+  await page.waitForFunction(
+    () => (document.querySelector('.gt-float-text')?.textContent ?? '').includes('已翻译'),
+    undefined,
+    { timeout: 5000 },
+  );
+  const cacheHitMs = Date.now() - tCache0;
+  const cachedCount = await page.evaluate(
+    () => document.querySelectorAll('.gt-block[data-gt-cached="1"]').length,
+  );
+  console.log(`  译文缓存命中: ${cachedCount}/20 段，耗时 ${cacheHitMs}ms`);
+  check('段级译文缓存全命中且 <1s', cachedCount === 20 && cacheHitMs < 1000, `${cachedCount}/20 · ${cacheHitMs}ms`);
+  await page.locator('.gt-panel .gt-cta').click();
+  await page.waitForTimeout(300);
+
   // ── 8b. 冷启动引擎：Cache 命中 + 翻译中停止 ──
   line('=== 8b. 关闭 offscreen 冷启动：Cache 命中 / 停止 / 还原 ===');
+  await sw.evaluate(() => chrome.storage.local.set({ translationCache: false }));
   await sw.evaluate(() => chrome.offscreen.closeDocument()).catch(() => {});
   const closedContexts = await sw.evaluate(() =>
     chrome.runtime.getContexts({}).then((cs) => cs.map((c) => c.contextType)),

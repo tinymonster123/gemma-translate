@@ -36,11 +36,14 @@ export function planBatchSize(
 }
 
 // 来自 browser-decode-budget exp11 与 perf-trace 的 Apple M4 / Gemma 4 E2B 实测代价参数。
-// batch=1 有 prefixCache（prefill ~125ms，decode ~26ms/tok）；
-// batch>1 无 prefixCache 且所有行需等长对齐，拖尾段会以 stepMs(B) 独自跑完剩余步数。
+// batch=1 复用 system prompt prefixCache（prefill ~125ms，decode ~26ms/tok）；
+// batch>1 因 ORT WebGPU GroupQueryAttention 禁止带 past 的多序列 prefill，需全量预填 system prompt，
+// 但在活跃槽位跌破 WebGPU 悬崖（>=4→<=3 或 >=2→1）时会触发尾段压缩，
+// 拖尾单段压缩后按 SERIAL_STEP_MS 跑完剩余步数，而非继续以 stepMs(B) 空转。
 const SERIAL_PREFILL_MS = 125;
 const SERIAL_STEP_MS = 26;
 const SYSTEM_PROMPT_TOKENS = 45;
+const COMPACT_OVERHEAD_MS = 12;
 
 function estOutputTokens(srcChars: number): number {
   return Math.max(3, Math.round(srcChars * 0.25));
@@ -54,6 +57,13 @@ function stepMsForBatch(batchSize: number): number {
   return 103 + (batchSize - 4) * 0.7;
 }
 
+function shouldCompactCost(currentBatch: number, activeCount: number): boolean {
+  if (activeCount <= 0 || activeCount >= currentBatch) return false;
+  if (currentBatch >= 4 && activeCount <= 3) return true;
+  if (currentBatch >= 2 && activeCount === 1) return true;
+  return false;
+}
+
 /** 估算逐段串行（含 prefixCache）耗时。 */
 export function estimateSerialMs(lengths: readonly number[]): number {
   let total = 0;
@@ -63,7 +73,13 @@ export function estimateSerialMs(lengths: readonly number[]): number {
   return total;
 }
 
-/** 估算张量级合批（左对齐 prefill + 同步 decode 到最长输出）耗时。 */
+/**
+ * 估算张量级合批（左对齐 prefill + 跨悬崖尾段压缩）耗时。
+ *
+ * - Prefill 包含 system prompt + 对齐后的用户文本（ORT WebGPU GQA 不支持 batch>1 复用 past）；
+ * - Decode 按各段预计输出长度升序推进，活跃数跨过 >=4→<=3 或 >=2→1 悬崖时
+ *   切换到压缩后批大小的步耗时（拖尾单段以 SERIAL_STEP_MS 收尾）。
+ */
 export function estimateBatchMs(lengths: readonly number[]): number {
   const b = lengths.length;
   if (b <= 1) return estimateSerialMs(lengths);
@@ -71,7 +87,34 @@ export function estimateBatchMs(lengths: readonly number[]): number {
   for (const len of lengths) if (len > maxLen) maxLen = len;
   const promptTokensPerRow = SYSTEM_PROMPT_TOKENS + Math.ceil(maxLen * 0.25);
   const prefillMs = 100 + 1.85 * b * promptTokensPerRow;
-  const decodeMs = stepMsForBatch(b) * estOutputTokens(maxLen);
+
+  const sortedTokens = lengths.map(estOutputTokens).sort((a, c) => a - c);
+  let currentBatch = b;
+  let active = b;
+  let prevSteps = 0;
+  let decodeMs = 0;
+
+  let i = 0;
+  while (i < sortedTokens.length) {
+    const finishAt = sortedTokens[i]!;
+    const delta = finishAt - prevSteps;
+    if (delta > 0) {
+      decodeMs += delta * stepMsForBatch(currentBatch);
+      prevSteps = finishAt;
+    }
+    let finishedNow = 0;
+    while (i < sortedTokens.length && sortedTokens[i] === finishAt) {
+      finishedNow += 1;
+      i += 1;
+    }
+    active -= finishedNow;
+    if (active <= 0) break;
+    if (shouldCompactCost(currentBatch, active)) {
+      currentBatch = active;
+      decodeMs += COMPACT_OVERHEAD_MS;
+    }
+  }
+
   return prefillMs + decodeMs;
 }
 
@@ -98,6 +141,8 @@ function selectProfitableBatch<T extends SchedulableItem>(
   if (maxCap <= 1 || pool.length <= 1) return [anchor];
 
   const anchorLen = Math.max(1, anchor.text.length);
+  // 视口内保持 <=2.2 以保障流畅流式；视口外 WideTile 受益于 batch prefixCache 与尾段压缩，适度放宽至 <=2.6。
+  const maxRatio = mode === 'offscreen' ? 2.6 : 2.2;
   // 按与锚点长度的接近程度排序（优先选长度最接近的邻居，减少填充与拖尾浪费）。
   const neighbors = pool
     .slice(1)
@@ -106,7 +151,7 @@ function selectProfitableBatch<T extends SchedulableItem>(
       const ratio = Math.max(len / anchorLen, anchorLen / len);
       return { item, ratio, diff: Math.abs(len - anchorLen) };
     })
-    .filter((c) => c.ratio <= 2.2)
+    .filter((c) => c.ratio <= maxRatio)
     .sort((a, b) => a.diff - b.diff);
 
   if (!neighbors.length) return [anchor];

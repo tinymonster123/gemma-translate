@@ -138,7 +138,12 @@ try {
 
   await page.goto(FIXTURE, { waitUntil: 'domcontentloaded' });
   await sw.evaluate(
-    (host) => chrome.storage.local.set({ modelHost: host, targetLanguage: 'zh-CN' }),
+    (host) =>
+      chrome.storage.local.set({
+        modelHost: host,
+        targetLanguage: 'zh-CN',
+        translationCache: false,
+      }),
     MODEL_HOST,
   );
   console.log(`模型源: ${MODEL_HOST}`);

@@ -1,4 +1,365 @@
-import { BaseStreamer, StoppingCriteria, Tensor, TextStreamer } from '@huggingface/transformers';
+import {
+  BaseStreamer,
+  LogitsProcessorList,
+  NoRepeatNGramLogitsProcessor,
+  RepetitionPenaltyLogitsProcessor,
+  StoppingCriteria,
+  Tensor,
+  TextStreamer,
+} from '@huggingface/transformers';
+import { ReusableCache } from './cache';
+
+export interface PrefixCpuTensor {
+  data: Uint16Array;
+  dims: number[];
+}
+
+async function readTensorRawData(tensor: any, releaseData = false): Promise<ArrayBufferView> {
+  if (typeof tensor?.getData === 'function') {
+    return await tensor.getData(releaseData);
+  }
+  if (typeof tensor?.ort_tensor?.getData === 'function') {
+    return await tensor.ort_tensor.getData(releaseData);
+  }
+  return tensor.data;
+}
+
+/**
+ * 读取 float16 张量（WebGPU 或 CPU）的原始 16-bit 位模式为独立 Uint16Array 副本。
+ * 兼容 Float16Array 与 Uint16Array 两种运行环境，不做浮点转换。
+ */
+export async function readFloat16AsUint16(tensor: any, releaseData = false): Promise<Uint16Array> {
+  const raw = await readTensorRawData(tensor, releaseData);
+  if (raw instanceof Uint16Array) {
+    return raw.slice();
+  }
+  return new Uint16Array(raw.buffer, raw.byteOffset, raw.byteLength / 2).slice();
+}
+
+/**
+ * 将 batch=1 的 system prompt KV 前缀 CPU 快照 `[1, ...]` 平铺复制为 `[batchSize, ...]`，
+ * 装入新的 ReusableCache 供批量推理的 prefill 阶段直接复用。
+ */
+export function tilePrefixCache(
+  prefixCpuTensors: Record<string, PrefixCpuTensor>,
+  batchSize: number,
+): ReusableCache {
+  if (!Number.isInteger(batchSize) || batchSize < 1) {
+    throw new RangeError(`batchSize must be a positive integer, got ${batchSize}`);
+  }
+  const cache = new ReusableCache();
+  const entries: Record<string, Tensor> = {};
+  for (const [name, { data, dims }] of Object.entries(prefixCpuTensors)) {
+    if (!dims.length || dims[0] !== 1) {
+      throw new Error(`Expected prefix tensor "${name}" batch dim 1, got [${dims.join(', ')}]`);
+    }
+    const rowLen = data.length;
+    const tiled = new Uint16Array(rowLen * batchSize);
+    for (let b = 0; b < batchSize; b++) {
+      tiled.set(data, b * rowLen);
+    }
+    entries[name] = new Tensor('float16', tiled, [batchSize, ...dims.slice(1)]);
+  }
+  cache.update(entries);
+  return cache;
+}
+
+/**
+ * 从 `[B, ...]` 布局的 float16 Uint16Array 中切出指定存活行，生成 `[keepRowIndices.length, ...]` 张量。
+ */
+export function sliceBatchRowsFloat16(
+  data: Uint16Array,
+  dims: readonly number[],
+  keepRowIndices: readonly number[],
+): Tensor {
+  const batchDim = dims[0] ?? 0;
+  const rowStride = dims.slice(1).reduce((a, b) => a * b, 1);
+  if (data.length !== batchDim * rowStride) {
+    throw new Error(
+      `Data length (${data.length}) does not match dims [${dims.join(', ')}] (${batchDim * rowStride})`,
+    );
+  }
+  const out = new Uint16Array(keepRowIndices.length * rowStride);
+  for (let i = 0; i < keepRowIndices.length; i++) {
+    const srcRow = keepRowIndices[i]!;
+    if (srcRow < 0 || srcRow >= batchDim) {
+      throw new RangeError(`Row index ${srcRow} out of bounds for batch size ${batchDim}`);
+    }
+    const srcOffset = srcRow * rowStride;
+    out.set(data.subarray(srcOffset, srcOffset + rowStride), i * rowStride);
+  }
+  return new Tensor('float16', out, [keepRowIndices.length, ...dims.slice(1)]);
+}
+
+/**
+ * 判断活跃槽位数量是否跨过了 ORT WebGPU 的耗时悬崖，值得回读并压缩 KV cache：
+ * - `currentBatch >= 4` 跌至 `activeCount <= 3`：逃离 105ms 的 MatMulNBitsWideTile 平台期，跌回 26–52ms/step；
+ * - `currentBatch >= 2` 跌至 `activeCount === 1`：从 38–52ms/step 跌回 26ms/step。
+ */
+export function shouldCompactBatch(currentBatch: number, activeCount: number): boolean {
+  if (activeCount <= 0 || activeCount >= currentBatch) return false;
+  if (currentBatch >= 4 && activeCount <= 3) return true;
+  if (currentBatch >= 2 && activeCount === 1) return true;
+  return false;
+}
+
+/**
+ * 原地压缩 ReusableCache 中的所有 KV 张量到存活行，并立即释放所有旧 GPU buffer。
+ */
+export async function compactKvCache(
+  cache: ReusableCache,
+  keepRowIndices: readonly number[],
+): Promise<void> {
+  const keys = Object.keys(cache).filter((key) => key.startsWith('past_'));
+  const compacted: Record<string, Tensor> = {};
+  for (const key of keys) {
+    const oldTensor = cache[key];
+    if (!oldTensor) continue;
+    const raw = await readFloat16AsUint16(oldTensor, true);
+    const dims = oldTensor.dims as number[];
+    compacted[key] = sliceBatchRowsFloat16(raw, dims, keepRowIndices);
+    delete cache[key];
+    oldTensor.dispose?.();
+  }
+  cache.update(compacted);
+}
+
+function extractPresentEntries(outputs: Record<string, any>): Record<string, any> {
+  const entries: Record<string, any> = {};
+  for (const name of Object.keys(outputs)) {
+    if (!name.startsWith('present')) continue;
+    const key = name
+      .replace('present_ssm', 'past_ssm')
+      .replace('present_conv', 'past_conv')
+      .replace('present_recurrent', 'past_recurrent')
+      .replace('present_compressor', 'past_compressor')
+      .replace('present_indexer', 'past_indexer')
+      .replace('present', 'past_key_values');
+    entries[key] = outputs[name];
+  }
+  return entries;
+}
+
+function disposeNonPresentOutputs(outputs: Record<string, any>): void {
+  for (const [name, value] of Object.entries(outputs)) {
+    if (!name.startsWith('present') && value?.location === 'gpu-buffer') {
+      value.dispose?.();
+    }
+  }
+}
+
+function extendAttentionMask(mask: Tensor, keepRowIndices?: readonly number[]): Tensor {
+  const [oldBatch, oldLen] = mask.dims as [number, number];
+  const oldData = mask.data as BigInt64Array;
+  const nextBatch = keepRowIndices ? keepRowIndices.length : oldBatch;
+  const nextLen = oldLen + 1;
+  const nextData = new BigInt64Array(nextBatch * nextLen);
+  for (let i = 0; i < nextBatch; i++) {
+    const srcRow = keepRowIndices ? keepRowIndices[i]! : i;
+    const srcOffset = srcRow * oldLen;
+    const dstOffset = i * nextLen;
+    nextData.set(oldData.subarray(srcOffset, srcOffset + oldLen), dstOffset);
+    nextData[dstOffset + oldLen] = 1n;
+  }
+  return new Tensor('int64', nextData, [nextBatch, nextLen]);
+}
+
+function argmaxRow(data: Float32Array, offset: number, vocabSize: number): number {
+  let bestIdx = 0;
+  let bestVal = data[offset]!;
+  for (let v = 1; v < vocabSize; v++) {
+    const val = data[offset + v]!;
+    if (val > bestVal) {
+      bestVal = val;
+      bestIdx = v;
+    }
+  }
+  return bestIdx;
+}
+
+export interface BatchCompactionEvent {
+  fromBatch: number;
+  toBatch: number;
+  step: number;
+  seqLen: number;
+}
+
+export interface BatchedGenerateOptions {
+  model: any;
+  input_ids: Tensor;
+  attention_mask: Tensor;
+  past_key_values?: ReusableCache;
+  eosTokenIds: number[];
+  slotMaxNewTokens: number[];
+  repetitionPenalty?: number;
+  noRepeatNgramSize?: number;
+  streamer?: BatchTextStreamer;
+  signal?: AbortSignal;
+  onCompact?: (event: BatchCompactionEvent) => void;
+}
+
+export interface BatchedGenerateResult {
+  sequencesBySlot: bigint[][];
+  compactions: BatchCompactionEvent[];
+}
+
+/**
+ * 支持「跨悬崖尾段压缩」与 batch prefixCache 复用的贪婪批量解码循环。
+ *
+ * 与 transformers.js `model.generate` 对齐：逐 step 调用 `prepare_inputs_for_generation`
+ * 与 `model.forward`，应用 RepetitionPenalty + NoRepeatNGram + 贪婪 argmax，
+ * 并在活跃槽位跌破 WebGPU 耗时悬崖（>=4→<=3 或 >=2→1）时回读并裁剪 KV cache，
+ * 同时通过 ReusableCache 实时释放每步被覆盖的 GPU buffer，确保零显存泄漏。
+ */
+export async function generateBatchedWithCompaction({
+  model,
+  input_ids,
+  attention_mask,
+  past_key_values,
+  eosTokenIds,
+  slotMaxNewTokens,
+  repetitionPenalty = 1.15,
+  noRepeatNgramSize = 6,
+  streamer,
+  signal,
+  onCompact,
+}: BatchedGenerateOptions): Promise<BatchedGenerateResult> {
+  const originalBatchSize = input_ids.dims[0] ?? 0;
+  const batchMaxNewTokens = slotMaxNewTokens.length ? Math.max(...slotMaxNewTokens) : 0;
+
+  let activeSlots = Array.from({ length: originalBatchSize }, (_, i) => i);
+  let allInputIds: bigint[][] = (input_ids.tolist() as Array<Array<bigint | number>>).map((row) =>
+    row.map((x) => BigInt(x)),
+  );
+  const sequencesBySlot: bigint[][] = [...allInputIds];
+  let rowFinished = new Array<boolean>(originalBatchSize).fill(false);
+  const eosSet = new Set(eosTokenIds.map((id) => BigInt(id)));
+  const compactions: BatchCompactionEvent[] = [];
+
+  const logitsProcessor = new LogitsProcessorList();
+  if (repetitionPenalty && repetitionPenalty !== 1.0) {
+    logitsProcessor.push(new RepetitionPenaltyLogitsProcessor(repetitionPenalty));
+  }
+  if (noRepeatNgramSize && noRepeatNgramSize > 0) {
+    logitsProcessor.push(new NoRepeatNGramLogitsProcessor(noRepeatNgramSize));
+  }
+
+  streamer?.put(allInputIds);
+
+  const cache = past_key_values ?? new ReusableCache();
+  let hasCache = Object.keys(cache).length > 0;
+  let currentInputIds = input_ids;
+  let currentAttentionMask = attention_mask;
+
+  try {
+    for (let step = 0; step < batchMaxNewTokens; step++) {
+      if (signal?.aborted) break;
+
+      let modelInputs: Record<string, any> = {
+        input_ids: currentInputIds,
+        attention_mask: currentAttentionMask,
+        position_ids: null,
+        ...(hasCache ? { past_key_values: cache } : {}),
+      };
+      if (typeof model.prepare_inputs_for_generation === 'function') {
+        modelInputs = model.prepare_inputs_for_generation(allInputIds, modelInputs, {});
+      } else if (hasCache) {
+        const pastLen = cache.get_seq_length();
+        const maskLen = currentAttentionMask.dims[1] ?? 0;
+        const idsLen = currentInputIds.dims[1] ?? 0;
+        if (maskLen <= idsLen && pastLen > 0 && pastLen < idsLen) {
+          modelInputs.input_ids = currentInputIds.slice(null, [pastLen, idsLen]);
+        }
+      }
+
+      const outputs = await model.forward(modelInputs);
+      const rawLogits = outputs.logits as Tensor;
+      const lastLogits =
+        rawLogits.dims.length === 3
+          ? rawLogits.slice(null, -1, null).to('float32')
+          : rawLogits.to('float32');
+
+      const presentEntries = extractPresentEntries(outputs);
+      if (Object.keys(presentEntries).length > 0) {
+        cache.update(presentEntries);
+        hasCache = true;
+      }
+      disposeNonPresentOutputs(outputs);
+
+      if (signal?.aborted) break;
+
+      const scores =
+        logitsProcessor.processors.length > 0
+          ? logitsProcessor._call(allInputIds, lastLogits)
+          : lastLogits;
+      const scoreData = scores.data as Float32Array;
+      const currentBatch = activeSlots.length;
+      const vocabSize = scores.dims[scores.dims.length - 1]!;
+      const nextTokens = new Array<bigint>(currentBatch);
+      const slotTokens: bigint[][] = Array.from({ length: originalBatchSize }, () => []);
+      const generatedCount = step + 1;
+
+      for (let row = 0; row < currentBatch; row++) {
+        const tok = BigInt(argmaxRow(scoreData, row * vocabSize, vocabSize));
+        nextTokens[row] = tok;
+        if (rowFinished[row]) continue;
+        const origSlot = activeSlots[row]!;
+        allInputIds[row]!.push(tok);
+        slotTokens[origSlot] = [tok];
+        const cap = slotMaxNewTokens[origSlot] ?? Number.POSITIVE_INFINITY;
+        if (eosSet.has(tok) || generatedCount >= cap) {
+          rowFinished[row] = true;
+        }
+      }
+
+      streamer?.put(slotTokens);
+
+      const keepRowIndices: number[] = [];
+      for (let row = 0; row < currentBatch; row++) {
+        if (!rowFinished[row]) keepRowIndices.push(row);
+      }
+      if (keepRowIndices.length === 0 || signal?.aborted) break;
+
+      if (shouldCompactBatch(currentBatch, keepRowIndices.length) && hasCache) {
+        const seqLen = cache.get_seq_length();
+        await compactKvCache(cache, keepRowIndices);
+        const nextBatch = keepRowIndices.length;
+        const event: BatchCompactionEvent = {
+          fromBatch: currentBatch,
+          toBatch: nextBatch,
+          step,
+          seqLen,
+        };
+        compactions.push(event);
+        onCompact?.(event);
+
+        activeSlots = keepRowIndices.map((r) => activeSlots[r]!);
+        allInputIds = keepRowIndices.map((r) => allInputIds[r]!);
+        rowFinished = new Array<boolean>(nextBatch).fill(false);
+
+        const nextIdsData = new BigInt64Array(nextBatch);
+        for (let i = 0; i < nextBatch; i++) {
+          nextIdsData[i] = nextTokens[keepRowIndices[i]!]!;
+        }
+        currentInputIds = new Tensor('int64', nextIdsData, [nextBatch, 1]);
+        currentAttentionMask = extendAttentionMask(currentAttentionMask, keepRowIndices);
+      } else {
+        const nextIdsData = new BigInt64Array(currentBatch);
+        for (let i = 0; i < currentBatch; i++) {
+          nextIdsData[i] = nextTokens[i]!;
+        }
+        currentInputIds = new Tensor('int64', nextIdsData, [currentBatch, 1]);
+        currentAttentionMask = extendAttentionMask(currentAttentionMask);
+      }
+    }
+
+    streamer?.end();
+  } finally {
+    cache.dispose();
+  }
+
+  return { sequencesBySlot, compactions };
+}
 
 /**
  * 将同批多条已分词的 prompt 对齐到等长且零 left-padding（attention_mask 全 1）。

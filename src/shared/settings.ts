@@ -9,6 +9,8 @@ export interface Settings {
   prefixCache: boolean;
   /** 批处理开关：视口 batch<=3 + 视口外按长度分桶 batch<=8（默认开启） */
   batchMode: boolean;
+  /** 段级持久译文缓存：重复导航栏/回访页面 0ms 命中（默认开启） */
+  translationCache: boolean;
 }
 
 const DEFAULTS: Settings = {
@@ -16,6 +18,7 @@ const DEFAULTS: Settings = {
   targetLanguage: 'zh-CN',
   prefixCache: true,
   batchMode: true,
+  translationCache: true,
 };
 
 export async function getSettings(): Promise<Settings> {
@@ -24,6 +27,7 @@ export async function getSettings(): Promise<Settings> {
     'targetLanguage',
     'prefixCache',
     'batchMode',
+    'translationCache',
   ])) as Record<string, unknown>;
   return {
     modelHost: typeof raw.modelHost === 'string' && raw.modelHost ? raw.modelHost : null,
@@ -31,6 +35,7 @@ export async function getSettings(): Promise<Settings> {
       typeof raw.targetLanguage === 'string' ? raw.targetLanguage : DEFAULTS.targetLanguage,
     prefixCache: raw.prefixCache !== false,
     batchMode: raw.batchMode !== false,
+    translationCache: raw.translationCache !== false,
   };
 }
 

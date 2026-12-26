@@ -173,6 +173,7 @@ export interface EngineSlotDoneEvent {
   text: string;
   chunks: number;
   ms: number;
+  prefix?: boolean;
   stats: {
     chunks: number;
     tokens: number;
